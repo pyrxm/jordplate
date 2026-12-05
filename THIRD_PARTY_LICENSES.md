@@ -23,6 +23,7 @@ project is recorded in `go.mod` / `go.sum`.
 | --- | --- | --- |
 | `github.com/agext/levenshtein` | Apache-2.0 | https://github.com/agext/levenshtein |
 | `github.com/apparentlymart/go-textseg/v15` | MIT (with Apache-2.0 Unicode tables) | https://github.com/apparentlymart/go-textseg |
+| `github.com/apparentlymart/go-textseg/v17` | MIT | https://github.com/apparentlymart/go-textseg |
 | `github.com/dustin/go-humanize` | MIT | https://github.com/dustin/go-humanize |
 | `github.com/google/go-cmp` | BSD-3-Clause | https://github.com/google/go-cmp |
 | `github.com/inconshreveable/mousetrap` | Apache-2.0 | https://github.com/inconshreveable/mousetrap |

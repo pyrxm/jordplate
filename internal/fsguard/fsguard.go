@@ -9,6 +9,7 @@
 package fsguard
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -148,7 +149,16 @@ func (g *Guard) WriteFile(p string, data []byte, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := g.root.MkdirAll(filepath.Dir(r), 0o755); err != nil {
+	dir := filepath.Dir(r)
+	if err := g.root.MkdirAll(dir, 0o755); err != nil {
+		// Go 1.26 reports a symlinked directory that escapes the root as
+		// EEXIST rather than an escape error (1.27 reports the escape).
+		// Stat follows the symlink and surfaces the real reason.
+		if errors.Is(err, fs.ErrExist) {
+			if _, serr := g.root.Stat(dir); serr != nil {
+				err = serr
+			}
+		}
 		return g.wrap(p, err)
 	}
 	return g.wrap(p, g.root.WriteFile(r, data, perm))
