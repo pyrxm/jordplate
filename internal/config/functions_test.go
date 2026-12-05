@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,10 +9,51 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/pyrxm/jordplate/internal/fsguard"
 	"github.com/zclconf/go-cty/cty"
 )
+
+// confined returns a Guard that confines file access to dir.
+func confined(t *testing.T, dir string) *fsguard.Guard {
+	t.Helper()
+	g, err := fsguard.Open(dir, false)
+	if err != nil {
+		t.Fatalf("fsguard.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = g.Close() })
+	return g
+}
+
+// outsideFixture creates <tmp>/root and <tmp>/outside/secret.txt and returns
+// (root, path to secret).
+func outsideFixture(t *testing.T) (string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "root")
+	outside := filepath.Join(tmp, "outside")
+	for _, d := range []string{root, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("s3cr3t"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root, secret
+}
+
+func wantOutsideErr(t *testing.T, err error) {
+	t.Helper()
+	var oe *fsguard.OutsideError
+	if !errors.As(err, &oe) {
+		t.Fatalf("err = %v, want *fsguard.OutsideError", err)
+	}
+}
 
 func TestEnvFunc(t *testing.T) {
 	t.Setenv("JORDPLATE_TEST", "value")
@@ -47,7 +89,8 @@ func TestFileFunc(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	got, err := fileFunc.Call([]cty.Value{cty.StringVal(path)})
+	fn := fileFunc(confined(t, dir))
+	got, err := fn.Call([]cty.Value{cty.StringVal(path)})
 	if err != nil {
 		t.Fatalf("fileFunc: %v", err)
 	}
@@ -55,8 +98,79 @@ func TestFileFunc(t *testing.T) {
 		t.Errorf("file = %q, want hello", got.AsString())
 	}
 
-	if _, err := fileFunc.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing"))}); err == nil {
+	if _, err := fn.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing"))}); err == nil {
 		t.Error("expected error for missing file, got nil")
+	}
+}
+
+func TestFileFuncs_RejectOutsideConfigDir(t *testing.T) {
+	root, secret := outsideFixture(t)
+	g := confined(t, root)
+	rel, err := filepath.Rel(root, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link.txt")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	for _, p := range []string{secret, filepath.Join(root, rel), link} {
+		t.Run(filepath.Base(p), func(t *testing.T) {
+			_, err := fileFunc(g).Call([]cty.Value{cty.StringVal(p)})
+			if err == nil || !strings.Contains(err.Error(), "--allow-any-path") {
+				t.Errorf("file(%q): err = %v, want confinement error", p, err)
+			}
+			_, err = tryFileFunc(g).Call([]cty.Value{cty.StringVal(p), cty.StringVal("fallback")})
+			if err == nil {
+				t.Errorf("tryfile(%q) fell back instead of failing", p)
+			}
+			_, err = fileexistsFunc(g).Call([]cty.Value{cty.StringVal(p)})
+			if err == nil {
+				t.Errorf("fileexists(%q) succeeded, want error", p)
+			}
+		})
+	}
+
+	_, err = filesetFunc(g).Call([]cty.Value{cty.StringVal(filepath.Dir(secret)), cty.StringVal("*")})
+	wantOutsideErr(t, err)
+}
+
+func TestFileFuncs_AllowAnyPath(t *testing.T) {
+	root, secret := outsideFixture(t)
+	g, err := fsguard.Open(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fileFunc(g).Call([]cty.Value{cty.StringVal(secret)})
+	if err != nil || got.AsString() != "s3cr3t" {
+		t.Errorf("file = %v, %v; want s3cr3t", got, err)
+	}
+}
+
+// Running from outside the config directory makes relative paths escape it;
+// the error should say why rather than only suggesting --allow-any-path.
+func TestFileFunc_RelativeFromOtherWorkingDirExplains(t *testing.T) {
+	root, _ := outsideFixture(t)
+	t.Chdir(filepath.Dir(root))
+	_, err := fileFunc(confined(t, root)).Call([]cty.Value{cty.StringVal("data.txt")})
+	if err == nil || !strings.Contains(err.Error(), "working directory") {
+		t.Errorf("err = %v, want working-directory hint", err)
+	}
+	wantOutsideErr(t, err)
+}
+
+// Relative paths resolve against the working directory, so running from the
+// config directory (the common case) keeps working unchanged.
+func TestFileFunc_RelativeToWorkingDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "data.txt"), []byte("rel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	got, err := fileFunc(confined(t, dir)).Call([]cty.Value{cty.StringVal("data.txt")})
+	if err != nil || got.AsString() != "rel" {
+		t.Errorf("file(data.txt) = %v, %v; want rel", got, err)
 	}
 }
 
@@ -67,7 +181,8 @@ func TestTryFileFunc(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	got, err := tryFileFunc.Call([]cty.Value{cty.StringVal(path), cty.StringVal("fallback")})
+	tryFile := tryFileFunc(confined(t, dir))
+	got, err := tryFile.Call([]cty.Value{cty.StringVal(path), cty.StringVal("fallback")})
 	if err != nil {
 		t.Fatalf("tryfile (existing): %v", err)
 	}
@@ -75,7 +190,7 @@ func TestTryFileFunc(t *testing.T) {
 		t.Errorf("got %q, want present", got.AsString())
 	}
 
-	got, err = tryFileFunc.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing")), cty.StringVal("fallback")})
+	got, err = tryFile.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing")), cty.StringVal("fallback")})
 	if err != nil {
 		t.Fatalf("tryfile (missing): %v", err)
 	}
@@ -186,7 +301,7 @@ func TestFilesetFunc(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := filesetFunc.Call([]cty.Value{cty.StringVal(dir), cty.StringVal(tc.pattern)})
+			got, err := filesetFunc(confined(t, dir)).Call([]cty.Value{cty.StringVal(dir), cty.StringVal(tc.pattern)})
 			if err != nil {
 				t.Fatalf("fileset: %v", err)
 			}
@@ -264,7 +379,7 @@ template "t" {
 }
 
 func TestFilesetFunc_InvalidPattern(t *testing.T) {
-	_, err := filesetFunc.Call([]cty.Value{cty.StringVal("."), cty.StringVal("[invalid")})
+	_, err := filesetFunc(confined(t, t.TempDir())).Call([]cty.Value{cty.StringVal("."), cty.StringVal("[invalid")})
 	if err == nil {
 		t.Error("expected error for invalid pattern, got nil")
 	}
@@ -365,17 +480,18 @@ func TestFileexistsFunc(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := fileexistsFunc.Call([]cty.Value{cty.StringVal(fpath)})
+	fileexists := fileexistsFunc(confined(t, dir))
+	got, err := fileexists.Call([]cty.Value{cty.StringVal(fpath)})
 	if err != nil || !got.True() {
 		t.Errorf("existing file: got=%v err=%v", got, err)
 	}
 
-	got, err = fileexistsFunc.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing"))})
+	got, err = fileexists.Call([]cty.Value{cty.StringVal(filepath.Join(dir, "missing"))})
 	if err != nil || got.True() {
 		t.Errorf("missing file: got=%v err=%v", got, err)
 	}
 
-	if _, err := fileexistsFunc.Call([]cty.Value{cty.StringVal(dir)}); err == nil {
+	if _, err := fileexists.Call([]cty.Value{cty.StringVal(dir)}); err == nil {
 		t.Error("fileexists on a directory should error")
 	}
 }
@@ -445,7 +561,8 @@ func TestUrlGetFunc(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := urlGetFunc.Call([]cty.Value{cty.StringVal(srv.URL + "/ok")})
+	urlGet := urlGetFunc(true)
+	got, err := urlGet.Call([]cty.Value{cty.StringVal(srv.URL + "/ok")})
 	if err != nil {
 		t.Fatalf("url_get: %v", err)
 	}
@@ -453,8 +570,53 @@ func TestUrlGetFunc(t *testing.T) {
 		t.Errorf("got %q, want hello", got.AsString())
 	}
 
-	if _, err := urlGetFunc.Call([]cty.Value{cty.StringVal(srv.URL + "/bad")}); err == nil {
+	if _, err := urlGet.Call([]cty.Value{cty.StringVal(srv.URL + "/bad")}); err == nil {
 		t.Error("expected error for HTTP 500")
+	}
+}
+
+// Without --allow-net, url_get must fail without making a request, including
+// when wrapped in try()/can().
+func TestUrlGetFunc_DisabledByDefault(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("leaked"))
+	}))
+	defer srv.Close()
+
+	_, err := urlGetFunc(false).Call([]cty.Value{cty.StringVal(srv.URL)})
+	if err == nil || !strings.Contains(err.Error(), "--allow-net") {
+		t.Errorf("url_get disabled: err = %v, want --allow-net hint", err)
+	}
+
+	dir := t.TempDir()
+	hcl := `
+locals {
+  body = try(url_get("` + srv.URL + `"), "fallback")
+  ok   = can(url_get("` + srv.URL + `"))
+}
+`
+	cfg, err := Load(writeHCL(t, dir, hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Locals["body"].AsString(); got != "fallback" {
+		t.Errorf("body = %q, want fallback", got)
+	}
+	if cfg.Locals["ok"].True() {
+		t.Error("can(url_get(...)) = true without --allow-net")
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("server received %d request(s) without --allow-net", n)
+	}
+
+	cfg, err = Load(writeHCL(t, dir, hcl), Options{AllowNet: true})
+	if err != nil {
+		t.Fatalf("Load(AllowNet): %v", err)
+	}
+	if got := cfg.Locals["body"].AsString(); got != "leaked" {
+		t.Errorf("body with AllowNet = %q, want leaked", got)
 	}
 }
 

@@ -29,13 +29,13 @@ func TestBinaryNameStripsPathAndExe(t *testing.T) {
 
 func TestApplyBinaryNameRewritesFlagDefault(t *testing.T) {
 	origUse, origLong := rootCmd.Use, rootCmd.Long
-	origCfg := renderConfigPath
+	origCfg := renderOpts.configPath
 	cfgFlag := renderCmd.Flags().Lookup("config")
 	origDefValue := cfgFlag.DefValue
 	defer func() {
 		rootCmd.Use = origUse
 		rootCmd.Long = origLong
-		renderConfigPath = origCfg
+		renderOpts.configPath = origCfg
 		cfgFlag.DefValue = origDefValue
 	}()
 
@@ -47,8 +47,8 @@ func TestApplyBinaryNameRewritesFlagDefault(t *testing.T) {
 	if !strings.HasPrefix(rootCmd.Long, "upplate ") {
 		t.Errorf("rootCmd.Long = %q, want it to start with 'upplate '", rootCmd.Long)
 	}
-	if renderConfigPath != "upplate.hcl" {
-		t.Errorf("renderConfigPath = %q, want upplate.hcl", renderConfigPath)
+	if renderOpts.configPath != "upplate.hcl" {
+		t.Errorf("renderOpts.configPath = %q, want upplate.hcl", renderOpts.configPath)
 	}
 	if cfgFlag.DefValue != "upplate.hcl" {
 		t.Errorf("--config DefValue = %q, want upplate.hcl", cfgFlag.DefValue)

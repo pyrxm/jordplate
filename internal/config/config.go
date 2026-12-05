@@ -2,10 +2,12 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
+	"github.com/pyrxm/jordplate/internal/fsguard"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -15,6 +17,15 @@ type Options struct {
 	// AllowExec enables the exec() HCL function. When false, exec() returns an
 	// error so untrusted configs cannot run external commands.
 	AllowExec bool
+
+	// AllowNet enables the url_get() HCL function. When false, url_get()
+	// returns an error so untrusted configs cannot make network requests
+	// (e.g. to exfiltrate secrets or reach cloud metadata endpoints).
+	AllowNet bool
+
+	// FS mediates file(), tryfile(), fileexists() and fileset(). When nil,
+	// Load confines them to the directory containing the config file.
+	FS *fsguard.Guard
 }
 
 // Config is the fully-evaluated jordplate configuration.
@@ -83,6 +94,14 @@ func Load(path string, opts Options) (*Config, error) {
 		return nil, diags
 	}
 
+	if opts.FS == nil {
+		g, err := fsguard.Open(filepath.Dir(path), false)
+		if err != nil {
+			return nil, err
+		}
+		defer g.Close()
+		opts.FS = g
+	}
 	funcs := stdFunctions(opts)
 
 	locals, err := evaluateLocals(content.Blocks.OfType("locals"), funcs)
