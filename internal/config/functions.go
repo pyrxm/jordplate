@@ -7,9 +7,11 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"dario.cat/mergo"
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/hashicorp/hcl/v2/ext/tryfunc"
+	"github.com/pyrxm/jordplate/internal/fsguard"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
@@ -32,8 +35,8 @@ import (
 func stdFunctions(opts Options) map[string]function.Function {
 	return map[string]function.Function{
 		"env":        envFunc,
-		"file":       fileFunc,
-		"tryfile":    tryFileFunc,
+		"file":       fileFunc(opts.FS),
+		"tryfile":    tryFileFunc(opts.FS),
 		"exec":       execFunc(opts.AllowExec),
 		"try":        tryfunc.TryFunc,
 		"can":        tryfunc.CanFunc,
@@ -65,7 +68,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 
 		"startswith": startsWithFunc,
 		"endswith":   endsWithFunc,
-		"fileset":    filesetFunc,
+		"fileset":    filesetFunc(opts.FS),
 
 		"element":   stdlib.ElementFunc,
 		"flatten":   stdlib.FlattenFunc,
@@ -82,7 +85,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"dirname":    dirnameFunc,
 		"basename":   basenameFunc,
 		"pathexpand": pathexpandFunc,
-		"fileexists": fileexistsFunc,
+		"fileexists": fileexistsFunc(opts.FS),
 
 		"base64encode": base64EncodeFunc,
 		"base64decode": base64DecodeFunc,
@@ -92,7 +95,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"sha256":       sha256Func,
 		"sha512":       sha512Func,
 
-		"url_get": urlGetFunc,
+		"url_get": urlGetFunc(opts.AllowNet),
 		"type":    typeFunc,
 
 		"get_platform": getPlatformFunc,
@@ -286,32 +289,43 @@ var endsWithFunc = function.New(&function.Spec{
 
 // fileset(path, pattern) -> sorted list of file paths (relative to path) matching
 // pattern. Patterns support `*`, `?`, character classes, and `**` recursive globs.
-var filesetFunc = function.New(&function.Spec{
-	Params: []function.Parameter{
-		{Name: "path", Type: cty.String},
-		{Name: "pattern", Type: cty.String},
-	},
-	Type: function.StaticReturnType(cty.Set(cty.String)),
-	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
-		root := args[0].AsString()
-		pattern := args[1].AsString()
-		if !doublestar.ValidatePattern(pattern) {
-			return cty.NilVal, fmt.Errorf("invalid fileset pattern %q", pattern)
-		}
-		matches, err := doublestar.Glob(os.DirFS(root), pattern, doublestar.WithFilesOnly())
-		if err != nil {
-			return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, err)
-		}
-		if len(matches) == 0 {
-			return cty.SetValEmpty(cty.String), nil
-		}
-		vals := make([]cty.Value, 0, len(matches))
-		for _, m := range matches {
-			vals = append(vals, cty.StringVal(filepath.ToSlash(m)))
-		}
-		return cty.SetVal(vals), nil
-	},
-})
+// path must be inside the config directory unless --allow-any-path is set.
+func filesetFunc(g *fsguard.Guard) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "path", Type: cty.String},
+			{Name: "pattern", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.Set(cty.String)),
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			root := args[0].AsString()
+			pattern := args[1].AsString()
+			if !doublestar.ValidatePattern(pattern) {
+				return cty.NilVal, fmt.Errorf("invalid fileset pattern %q", pattern)
+			}
+			abs, err := filepath.Abs(root)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			fsys, err := g.FS(abs)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, explainRelative(g, root, err))
+			}
+			matches, err := doublestar.Glob(fsys, pattern, doublestar.WithFilesOnly())
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, err)
+			}
+			if len(matches) == 0 {
+				return cty.SetValEmpty(cty.String), nil
+			}
+			vals := make([]cty.Value, 0, len(matches))
+			for _, m := range matches {
+				vals = append(vals, cty.StringVal(filepath.ToSlash(m)))
+			}
+			return cty.SetVal(vals), nil
+		},
+	})
+}
 
 // env(name)           -> string, "" if unset
 // env(name, default)  -> string, default if unset
@@ -333,37 +347,70 @@ var envFunc = function.New(&function.Spec{
 	},
 })
 
-// file(path) -> string contents, errors if missing
-var fileFunc = function.New(&function.Spec{
-	Params: []function.Parameter{{Name: "path", Type: cty.String}},
-	Type:   function.StaticReturnType(cty.String),
-	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
-		b, err := os.ReadFile(args[0].AsString())
-		if err != nil {
-			return cty.NilVal, err
-		}
-		return cty.StringVal(string(b)), nil
-	},
-})
+// Relative paths given to the file functions (file, tryfile, fileexists,
+// fileset) resolve against the process working directory, as they always
+// have; the guard then rejects anything outside the config directory unless
+// --allow-any-path is set.
+func readGuarded(g *fsguard.Guard, p string) ([]byte, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return nil, err
+	}
+	b, err := g.ReadFile(abs)
+	return b, explainRelative(g, p, err)
+}
 
-// tryfile(path, default) -> string contents, default if missing
-var tryFileFunc = function.New(&function.Spec{
-	Params: []function.Parameter{
-		{Name: "path", Type: cty.String},
-		{Name: "default", Type: cty.String},
-	},
-	Type: function.StaticReturnType(cty.String),
-	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
-		b, err := os.ReadFile(args[0].AsString())
-		if err != nil {
-			if os.IsNotExist(err) {
-				return args[1], nil
+// explainRelative adds context when a relative path lands outside the config
+// directory only because jordplate was run from somewhere else. In that case
+// the right fix is to change directory, not to pass --allow-any-path.
+func explainRelative(g *fsguard.Guard, p string, err error) error {
+	var oe *fsguard.OutsideError
+	if err == nil || filepath.IsAbs(p) || !errors.As(err, &oe) {
+		return err
+	}
+	wd, werr := os.Getwd()
+	if werr != nil || g.Check(wd) == nil {
+		return err
+	}
+	return fmt.Errorf("relative paths in file functions resolve against the working directory (%s); run from %s instead: %w", wd, g.Dir(), err)
+}
+
+// file(path) -> string contents, errors if missing
+func fileFunc(g *fsguard.Guard) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			b, err := readGuarded(g, args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
 			}
-			return cty.NilVal, err
-		}
-		return cty.StringVal(string(b)), nil
-	},
-})
+			return cty.StringVal(string(b)), nil
+		},
+	})
+}
+
+// tryfile(path, default) -> string contents, default if missing. A path
+// outside the config directory is an error, not a miss.
+func tryFileFunc(g *fsguard.Guard) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "path", Type: cty.String},
+			{Name: "default", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			b, err := readGuarded(g, args[0].AsString())
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return args[1], nil
+				}
+				return cty.NilVal, err
+			}
+			return cty.StringVal(string(b)), nil
+		},
+	})
+}
 
 // exec(cmd, args...) -> trimmed stdout. Disabled unless --allow-exec is set.
 func execFunc(allow bool) function.Function {
@@ -551,25 +598,32 @@ var pathexpandFunc = stringPathFunc(func(p string) (string, error) {
 })
 
 // fileexists(path) -> bool. True for regular files, false if missing,
-// errors if the path exists but is a directory.
-var fileexistsFunc = function.New(&function.Spec{
-	Params: []function.Parameter{{Name: "path", Type: cty.String}},
-	Type:   function.StaticReturnType(cty.Bool),
-	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-		p := args[0].AsString()
-		info, err := os.Stat(p)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return cty.False, nil
+// errors if the path exists but is a directory or is outside the config
+// directory.
+func fileexistsFunc(g *fsguard.Guard) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			p := args[0].AsString()
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return cty.NilVal, err
 			}
-			return cty.NilVal, err
-		}
-		if info.IsDir() {
-			return cty.NilVal, fmt.Errorf("fileexists: %s is a directory, not a file", p)
-		}
-		return cty.True, nil
-	},
-})
+			info, err := g.Stat(abs)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return cty.False, nil
+				}
+				return cty.NilVal, explainRelative(g, p, err)
+			}
+			if info.IsDir() {
+				return cty.NilVal, fmt.Errorf("fileexists: %s is a directory, not a file", p)
+			}
+			return cty.True, nil
+		},
+	})
+}
 
 // -----------------------------------------------------------------------------
 // Encoding & hashing: base64encode/decode, urlencode, md5, sha1, sha256, sha512
@@ -627,27 +681,34 @@ var (
 // -----------------------------------------------------------------------------
 
 // url_get(url) -> string body. Performs an HTTP GET with a 10s timeout and
-// caps the response body at 10 MiB.
-var urlGetFunc = function.New(&function.Spec{
-	Params: []function.Parameter{{Name: "url", Type: cty.String}},
-	Type:   function.StaticReturnType(cty.String),
-	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Get(args[0].AsString())
-		if err != nil {
-			return cty.NilVal, fmt.Errorf("url_get: %w", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return cty.NilVal, fmt.Errorf("url_get: HTTP %d", resp.StatusCode)
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
-		if err != nil {
-			return cty.NilVal, fmt.Errorf("url_get: read body: %w", err)
-		}
-		return cty.StringVal(string(body)), nil
-	},
-})
+// caps the response body at 10 MiB. Disabled unless --allow-net is set. The
+// check lives in Impl so try()/can() cannot bypass it: they only swallow the
+// error, and no request is made.
+func urlGetFunc(allow bool) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "url", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			if !allow {
+				return cty.NilVal, fmt.Errorf("url_get() is disabled; pass --allow-net to enable network access")
+			}
+			client := &http.Client{Timeout: 10 * time.Second}
+			resp, err := client.Get(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("url_get: %w", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return cty.NilVal, fmt.Errorf("url_get: HTTP %d", resp.StatusCode)
+			}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("url_get: read body: %w", err)
+			}
+			return cty.StringVal(string(body)), nil
+		},
+	})
+}
 
 // -----------------------------------------------------------------------------
 // Misc: type

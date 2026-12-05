@@ -82,13 +82,17 @@ Renders every template block declared in the config file.
 ```
 jordplate render [flags]
 
-  -c, --config string   path to HCL configuration file (default "jordplate.hcl")
-      --dry-run         print rendered output instead of writing files
-      --allow-exec      allow exec() and pre_hook/post_hook blocks to run external commands
+  -c, --config string    path to HCL configuration file (default "jordplate.hcl")
+      --dry-run          print rendered output instead of writing files
+      --allow-exec       allow exec() and pre_hook/post_hook blocks to run external commands
+      --allow-net        allow url_get() to make HTTP requests
+      --allow-any-path   allow template paths, includes and file functions to reach
+                         outside the config file's directory
 ```
 
 Source/destination paths in the config are resolved relative to the directory
-of the HCL config file.
+of the HCL config file, and must stay inside it unless `--allow-any-path` is
+passed. See [Security](#security).
 
 ### `fmt`
 
@@ -134,7 +138,10 @@ template "name" {
 }
 ```
 
-`source` and `destination` are paths relative to the HCL config file.
+`source` and `destination` are paths relative to the HCL config file's
+directory. Both must resolve inside that directory (absolute paths, `..` and
+symlinks that lead outside are rejected) unless `--allow-any-path` is passed.
+Every template's paths are checked before any hook runs or any file is written.
 
 #### `count`
 
@@ -238,7 +245,13 @@ templates still render. With `--dry-run`, hooks are never executed; instead
 | `fileexists(path)` | `true` if a regular file exists at `path` |
 | `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs |
 | `exec(cmd, args...)` | Run an external command and return trimmed stdout. Disabled unless `--allow-exec` is passed |
-| `url_get(url)` | HTTP GET, returns response body. 10 s timeout, body capped at 10 MiB |
+| `url_get(url)` | HTTP GET, returns response body. 10 s timeout, body capped at 10 MiB. Disabled unless `--allow-net` is passed |
+
+`file`, `tryfile`, `fileexists` and `fileset` resolve relative paths against
+the **working directory** (unlike template `source`/`destination`, which are
+relative to the config file), and can only reach files inside the config
+file's directory unless `--allow-any-path` is passed. Run `jordplate` from the
+config directory to keep relative paths simple.
 
 ### Paths
 
@@ -323,11 +336,48 @@ metadata:
 **Strict mode**: undefined variables raise a render error rather than silently
 producing an empty string, so typos surface immediately at render time.
 
+**Includes**: `{% include %}`, `{% import %}`, `{% from ... import %}` and
+`{% extends %}` resolve relative to the including template and, like template
+sources, must stay inside the config file's directory unless `--allow-any-path`
+is passed.
+
 ## Security
 
-`exec()` runs arbitrary shell commands and is **disabled by default**. Pass
-`--allow-exec` to enable it, and only do so for configurations you trust.
-Treat HCL config files the same way you would treat shell scripts.
+Treat a jordplate config and its templates like a script: review configs from
+untrusted sources (pull requests, third-party repositories) before rendering
+them, and never pass an `--allow-*` flag for a config you have not reviewed.
+
+Without any flags, jordplate limits what a config can do:
+
+| Capability | Default | Enable with |
+| --- | --- | --- |
+| Read environment variables (`env()`) | allowed | — |
+| Read files inside the config directory (template sources, includes, `file()`, `tryfile()`, `fileexists()`, `fileset()`) | allowed | — |
+| Write rendered files inside the config directory | allowed | — |
+| Read or write files anywhere else | **blocked** | `--allow-any-path` |
+| Make HTTP requests (`url_get()`) | **blocked** | `--allow-net` |
+| Run commands (`exec()`, `pre_hook`, `post_hook`) | **blocked** | `--allow-exec` |
+
+"The config directory" is the directory containing the HCL file. Confinement
+uses Go's [`os.Root`](https://pkg.go.dev/os#Root): absolute paths, `..`
+components and symlinks that lead outside the directory are rejected when the
+file is opened, including symlinks committed to a repository. Symlinks inside
+the directory must be relative. The flags are checked inside each function, so
+`try()` and `can()` cannot be used to get around them.
+
+What the defaults do **not** protect against:
+
+- **Secrets in the environment.** `env()` can read any variable, including CI
+  secrets, and a config can write the values into rendered files. Review
+  rendered output from an untrusted config before committing or publishing it.
+- **Files inside the config directory.** A config can overwrite anything in
+  its own directory tree. If the config sits at a repository root, that
+  includes files other tools execute, such as `.git/hooks/*` (which is not
+  tracked, so `git diff` will not show it), CI workflows and Makefiles. Keep
+  configs you do not control in a dedicated subdirectory.
+- **`--dry-run` is not a sandbox.** It skips hooks and file writes, but still
+  evaluates every HCL expression, including `env()`, file reads and (if
+  enabled) `exec()` and `url_get()`.
 
 ## License
 

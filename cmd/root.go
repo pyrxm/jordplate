@@ -47,11 +47,12 @@ func binaryName(argv0 string) string {
 func applyBinaryName(name string) {
 	rootCmd.Use = name
 	rootCmd.Long = fmt.Sprintf(`%s renders Jinja2 template files using values defined in an HCL
-configuration file. Locals can be computed from environment variables, files,
-and (with --allow-exec) external commands.`, name)
+configuration file. Locals can be computed from environment variables, files
+inside the config directory, HTTP requests (with --allow-net), and external
+commands (with --allow-exec).`, name)
 
 	defaultCfg := name + ".hcl"
-	renderConfigPath = defaultCfg
+	renderOpts.configPath = defaultCfg
 	if f := renderCmd.Flags().Lookup("config"); f != nil {
 		f.DefValue = defaultCfg
 	}
