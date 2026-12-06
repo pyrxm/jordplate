@@ -59,10 +59,16 @@ func runRender(stdout, stderr io.Writer, o renderOptions) error {
 	// Reject out-of-tree paths before running hooks or writing anything, so a
 	// bad config fails without partial output. Symlink escapes are caught
 	// later, when the file is actually opened.
+	writers := map[string]string{} // resolved destination -> template name
 	for _, tpl := range cfg.Templates {
 		if !tpl.Enabled {
 			continue
 		}
+		dest := fsys.Resolve(tpl.Destination)
+		if other, ok := writers[dest]; ok {
+			return fmt.Errorf("templates '%s' and '%s' both write %s", other, tpl.Name, dest)
+		}
+		writers[dest] = tpl.Name
 		if err := fsys.Check(tpl.Source); err != nil {
 			return fmt.Errorf("template '%s' source: %w", tpl.Name, err)
 		}
@@ -75,17 +81,27 @@ func runRender(stdout, stderr io.Writer, o renderOptions) error {
 		return err
 	}
 
-	for _, tpl := range cfg.Templates {
+	// Render everything before writing anything, so a template error leaves
+	// existing output untouched.
+	outs := make([]string, len(cfg.Templates))
+	for i, tpl := range cfg.Templates {
+		if !tpl.Enabled {
+			continue
+		}
+		out, err := render.Render(fsys, tpl.Source, tpl.Values)
+		if err != nil {
+			return fmt.Errorf("render template '%s': %w", tpl.Name, err)
+		}
+		outs[i] = out
+	}
+
+	for i, tpl := range cfg.Templates {
 		if !tpl.Enabled {
 			fmt.Fprintf(stdout, "skipped '%s' (disabled)\n", tpl.Name)
 			continue
 		}
 		dest := fsys.Resolve(tpl.Destination)
-
-		out, err := render.Render(fsys, tpl.Source, tpl.Values)
-		if err != nil {
-			return fmt.Errorf("render template '%s': %w", tpl.Name, err)
-		}
+		out := outs[i]
 
 		if o.dryRun {
 			fmt.Fprintf(stdout, "# template '%s' -> %s\n%s\n", tpl.Name, dest, out)
@@ -119,7 +135,8 @@ func runHooks(stdout, stderr io.Writer, kind string, hooks []config.Hook, baseDi
 		return nil
 	}
 	for _, h := range hooks {
-		fmt.Fprintf(stdout, "running %s '%s': %s\n", kind, h.Name, strings.Join(h.Command, " "))
+		// Name only: the command can carry secrets and stdout often lands in CI logs.
+		fmt.Fprintf(stdout, "running %s '%s'\n", kind, h.Name)
 		c := exec.Command(h.Command[0], h.Command[1:]...)
 		c.Dir = baseDir
 		c.Stdout = stdout

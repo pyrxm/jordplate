@@ -82,6 +82,29 @@ template "t" {
 	}
 }
 
+func TestLoad_LocalsIndexReference(t *testing.T) {
+	// b is only ready after c and d, so a is evaluated too early unless
+	// local["b"] counts as a dependency. Evaluation order is random, hence
+	// the repeats.
+	hcl := `
+locals {
+  a = local["b"]
+  b = local.c
+  c = local.d
+  d = "x"
+}
+`
+	for range 10 {
+		cfg, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := cfg.Locals["a"].AsString(); got != "x" {
+			t.Fatalf("a = %q, want x", got)
+		}
+	}
+}
+
 func TestLoad_LocalsCycle(t *testing.T) {
 	dir := t.TempDir()
 	hcl := `
@@ -324,6 +347,36 @@ template "region" {
 	}
 }
 
+func TestLoad_ForEachSet(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"b.j2", "a.j2"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hcl := `
+template "t" {
+  for_each    = fileset("` + filepath.ToSlash(dir) + `", "*.j2")
+  source      = each.key
+  destination = "out/${each.value}"
+}
+`
+	cfg, err := Load(writeHCL(t, dir, hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Sorted, with each.key == each.value.
+	want := [][2]string{{`t["a.j2"]`, "out/a.j2"}, {`t["b.j2"]`, "out/b.j2"}}
+	if len(cfg.Templates) != len(want) {
+		t.Fatalf("got %d templates, want %d", len(cfg.Templates), len(want))
+	}
+	for i, w := range want {
+		if got := cfg.Templates[i]; got.Name != w[0] || got.Destination != w[1] {
+			t.Errorf("templates[%d] = %q -> %q, want %q -> %q", i, got.Name, got.Destination, w[0], w[1])
+		}
+	}
+}
+
 func TestLoad_ForEachInvalid(t *testing.T) {
 	cases := []struct {
 		name string
@@ -414,6 +467,32 @@ template "shard" {
 	}
 }
 
+func TestLoad_DisabledInstanceNotEvaluated(t *testing.T) {
+	// "old" has no namespaces, so its values would fail if evaluated.
+	hcl := `
+locals {
+  clusters = {
+    prod = { enabled = true, namespaces = ["a"] }
+    old  = { enabled = false }
+  }
+}
+template "c" {
+  for_each    = local.clusters
+  enabled     = each.value.enabled
+  source      = "x.j2"
+  destination = "out/${each.key}"
+  values      = { ns = each.value.namespaces }
+}
+`
+	cfg, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Templates) != 2 || cfg.Templates[0].Enabled || !cfg.Templates[1].Enabled {
+		t.Errorf("templates = %+v, want c[\"old\"] disabled, c[\"prod\"] enabled", cfg.Templates)
+	}
+}
+
 func TestLoad_EnabledNotBool(t *testing.T) {
 	dir := t.TempDir()
 	hcl := `
@@ -439,6 +518,26 @@ func TestLoad_MissingRequiredAttribute(t *testing.T) {
 	_, err := Load(writeHCL(t, dir, hcl), Options{})
 	if err == nil {
 		t.Fatal("expected error for missing required attribute, got nil")
+	}
+}
+
+func TestLoad_NullPathIsError(t *testing.T) {
+	for attr, hcl := range map[string]string{
+		"source": `
+template "t" {
+  source      = true ? null : "x.j2"
+  destination = "x.out"
+}`,
+		"destination": `
+template "t" {
+  source      = "x.j2"
+  destination = true ? null : "x.out"
+}`,
+	} {
+		_, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+		if err == nil || !strings.Contains(err.Error(), attr+" must be a string") {
+			t.Errorf("%s = null: err = %v, want %q", attr, err, attr+" must be a string")
+		}
 	}
 }
 

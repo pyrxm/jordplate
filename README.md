@@ -141,7 +141,9 @@ template "name" {
 `source` and `destination` are paths relative to the HCL config file's
 directory. Both must resolve inside that directory (absolute paths, `..` and
 symlinks that lead outside are rejected) unless `--allow-any-path` is passed.
-Every template's paths are checked before any hook runs or any file is written.
+Every template's paths are checked before any hook runs or any file is written,
+and every template is rendered before any file is written, so a template error
+leaves existing output untouched.
 
 #### `count`
 
@@ -196,6 +198,14 @@ template "shard" {
 }
 ```
 
+`enabled` is evaluated first. For a disabled instance, `source`,
+`destination` and `values` are not evaluated at all, so they may reference
+data that only enabled instances have (for example `each.value.namespaces`
+when disabled entries omit it).
+
+No two enabled templates may write the same `destination`; that is an error
+rather than the last one silently winning.
+
 ### `pre_hook` / `post_hook`
 
 External commands that run before (`pre_hook`) and after (`post_hook`) the
@@ -224,7 +234,9 @@ post_hook "apply" {
   cycles are rejected at load time.
 - Hooks see `local.*` and any other top-level evaluation context, so commands
   can be parameterised: `command = ["echo", local.app_name]`.
-- Hook stdout/stderr are streamed live. The first hook that exits non-zero
+- Hook stdout/stderr are streamed live. Before each hook runs, only its name
+  is printed (`running pre_hook 'fetch_secrets'`), not its command, since
+  commands can carry secrets into CI logs. The first hook that exits non-zero
   aborts the run.
 - Working directory is the directory containing the HCL config file.
 
@@ -244,8 +256,8 @@ templates still render. With `--dry-run`, hooks are never executed; instead
 | `tryfile(path, default)` | Read file contents, return default if missing |
 | `fileexists(path)` | `true` if a regular file exists at `path` |
 | `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs |
-| `exec(cmd, args...)` | Run an external command and return trimmed stdout. Disabled unless `--allow-exec` is passed |
-| `url_get(url)` | HTTP GET, returns response body. 10 s timeout, body capped at 10 MiB. Disabled unless `--allow-net` is passed |
+| `exec(cmd, args...)` | Run an external command in the config file's directory (like hooks) and return trimmed stdout. Disabled unless `--allow-exec` is passed |
+| `url_get(url)` | HTTP GET, returns response body. 10 s timeout; a body over 10 MiB is an error. Disabled unless `--allow-net` is passed |
 
 `file`, `tryfile`, `fileexists` and `fileset` resolve relative paths against
 the **working directory** (unlike template `source`/`destination`, which are
@@ -355,6 +367,7 @@ Without any flags, jordplate limits what a config can do:
 | Read files inside the config directory (template sources, includes, `file()`, `tryfile()`, `fileexists()`, `fileset()`) | allowed | — |
 | Write rendered files inside the config directory | allowed | — |
 | Read or write files anywhere else | **blocked** | `--allow-any-path` |
+| Write into a `.git` directory (even inside the config directory) | **blocked** | `--allow-any-path` |
 | Make HTTP requests (`url_get()`) | **blocked** | `--allow-net` |
 | Run commands (`exec()`, `pre_hook`, `post_hook`) | **blocked** | `--allow-exec` |
 
@@ -371,13 +384,15 @@ What the defaults do **not** protect against:
   secrets, and a config can write the values into rendered files. Review
   rendered output from an untrusted config before committing or publishing it.
 - **Files inside the config directory.** A config can overwrite anything in
-  its own directory tree. If the config sits at a repository root, that
-  includes files other tools execute, such as `.git/hooks/*` (which is not
-  tracked, so `git diff` will not show it), CI workflows and Makefiles. Keep
-  configs you do not control in a dedicated subdirectory.
+  its own directory tree except `.git` directories (writes there, including
+  through symlinks, are refused because `.git/config` and hooks can make git
+  run commands). If the config sits at a repository root, that still includes
+  files other tools execute, such as CI workflows, Makefiles and `.envrc`.
+  Keep configs you do not control in a dedicated subdirectory.
 - **`--dry-run` is not a sandbox.** It skips hooks and file writes, but still
-  evaluates every HCL expression, including `env()`, file reads and (if
-  enabled) `exec()` and `url_get()`.
+  evaluates every HCL expression (except inside disabled template
+  instances), including `env()`, file reads and (if enabled) `exec()` and
+  `url_get()`.
 
 ## License
 

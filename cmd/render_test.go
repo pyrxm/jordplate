@@ -61,6 +61,19 @@ func TestRunHooks_DryRunDoesNotExecute(t *testing.T) {
 	}
 }
 
+func TestRunHooks_DoesNotEchoCommand(t *testing.T) {
+	// Commands can carry secrets (tokens from env() or file()), and stdout
+	// usually ends up in CI logs.
+	hooks := []config.Hook{{Name: "h", Command: []string{"sh", "-c", "true", "secret-token"}}}
+	var stdout, stderr bytes.Buffer
+	if err := runHooks(&stdout, &stderr, "pre_hook", hooks, t.TempDir(), true, false); err != nil {
+		t.Fatalf("runHooks: %v", err)
+	}
+	if strings.Contains(stdout.String(), "secret-token") {
+		t.Errorf("hook command echoed to stdout: %q", stdout.String())
+	}
+}
+
 func TestRunHooks_SkipsWhenAllowExecFalse(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "marker")
@@ -123,6 +136,52 @@ func assertEmptyDir(t *testing.T, dir string) {
 	}
 	for _, e := range entries {
 		t.Errorf("unexpected entry in %s: %s", dir, e.Name())
+	}
+}
+
+func TestRunRender_RenderErrorWritesNothing(t *testing.T) {
+	// "b" has no value for {{ who }}, so it fails after "a" rendered fine.
+	proj, _ := renderFixture(t, `
+template "a" {
+  source      = "hello.j2"
+  destination = "out/a.txt"
+  values      = { who = "world" }
+}
+template "b" {
+  source      = "hello.j2"
+  destination = "out/b.txt"
+}
+`)
+	var stdout, stderr bytes.Buffer
+	err := runRender(&stdout, &stderr, renderOptions{configPath: filepath.Join(proj, "jordplate.hcl")})
+	if err == nil || !strings.Contains(err.Error(), "render template 'b'") {
+		t.Fatalf("err = %v, want render error for template 'b'", err)
+	}
+	if _, err := os.Stat(filepath.Join(proj, "out")); !os.IsNotExist(err) {
+		t.Errorf("output written before template 'b' failed (stat err = %v)", err)
+	}
+}
+
+func TestRunRender_DuplicateDestinationRejected(t *testing.T) {
+	proj, _ := renderFixture(t, `
+template "a" {
+  source      = "hello.j2"
+  destination = "out/same.txt"
+  values      = { who = "a" }
+}
+template "b" {
+  source      = "hello.j2"
+  destination = "./out/same.txt"
+  values      = { who = "b" }
+}
+`)
+	var stdout, stderr bytes.Buffer
+	err := runRender(&stdout, &stderr, renderOptions{configPath: filepath.Join(proj, "jordplate.hcl")})
+	if err == nil || !strings.Contains(err.Error(), "'a' and 'b'") {
+		t.Fatalf("err = %v, want duplicate destination error naming 'a' and 'b'", err)
+	}
+	if _, err := os.Stat(filepath.Join(proj, "out")); !os.IsNotExist(err) {
+		t.Errorf("output written despite duplicate destination (stat err = %v)", err)
 	}
 }
 

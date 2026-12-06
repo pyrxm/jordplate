@@ -1,6 +1,8 @@
 package config
 
 import (
+	"math/big"
+
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -57,8 +59,11 @@ func ToGo(v cty.Value) any {
 	case ty == cty.Number:
 		bf := v.AsBigFloat()
 		if bf.IsInt() {
-			i, _ := bf.Int64()
-			return i
+			if i, acc := bf.Int64(); acc == big.Exact {
+				return i
+			}
+			// shortcut: whole numbers beyond int64 become exact decimal strings, so templates cannot do math on them; switch to *big.Int if that is ever needed.
+			return bf.Text('f', 0)
 		}
 		f, _ := bf.Float64()
 		return f

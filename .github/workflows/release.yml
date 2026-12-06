@@ -17,7 +17,9 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Not go.mod: its `go 1.26.0` would pin that exact patch release, and
+          # binaries would miss every later Go security fix.
+          go-version: stable
           cache: true
 
       - uses: goreleaser/goreleaser-action@v6

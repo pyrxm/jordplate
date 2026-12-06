@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -18,6 +19,9 @@ func TestToGo(t *testing.T) {
 		{"bool_false", cty.False, false},
 		{"int", cty.NumberIntVal(42), int64(42)},
 		{"float", cty.NumberFloatVal(3.14), 3.14},
+		{"max_int64", cty.NumberIntVal(math.MaxInt64), int64(math.MaxInt64)},
+		{"int_beyond_int64", cty.MustParseNumberVal("12345678901234567890"), "12345678901234567890"},
+		{"negative_int_beyond_int64", cty.MustParseNumberVal("-1e20"), "-100000000000000000000"},
 		{"null_string", cty.NullVal(cty.String), nil},
 		{"null_dynamic", cty.NullVal(cty.DynamicPseudoType), nil},
 		{

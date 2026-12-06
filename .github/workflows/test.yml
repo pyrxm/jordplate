@@ -135,3 +135,19 @@ jobs:
           echo "vet exit:  ${{ steps.vet.outputs.exit }}"
           echo "test exit: ${{ steps.test.outputs.exit }}"
           exit 1
+
+  # The job above runs the exact go.mod version (the minimum); releases are
+  # built with the latest stable Go, so test that too.
+  test-stable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - run: go vet ./...
+
+      - run: go test -race -count=1 ./...
