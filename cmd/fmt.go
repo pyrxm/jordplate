@@ -63,6 +63,8 @@ change and exits with status 1 if any file is not already formatted.`,
 // file it is returned as-is (regardless of extension, so the user can format a
 // non-standard filename explicitly). If p is a directory, .hcl files inside it
 // are listed; with recursive=true, the walk descends into subdirectories.
+// Symlinks found in a directory are skipped: in a checked-out repo, x.hcl could
+// point at a file outside it (~/.bashrc) that fmt would then rewrite.
 func collectHCLFiles(p string, recursive bool) ([]string, error) {
 	info, err := os.Stat(p)
 	if err != nil {
@@ -79,7 +81,7 @@ func collectHCLFiles(p string, recursive bool) ([]string, error) {
 		}
 		var out []string
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".hcl") {
+			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".hcl") {
 				out = append(out, filepath.Join(p, e.Name()))
 			}
 		}
@@ -91,7 +93,7 @@ func collectHCLFiles(p string, recursive bool) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(path, ".hcl") {
+		if d.Type().IsRegular() && strings.HasSuffix(path, ".hcl") {
 			out = append(out, path)
 		}
 		return nil
@@ -113,10 +115,42 @@ func formatHCLFile(path string, check bool) (changed bool, err error) {
 	if check {
 		return true, nil
 	}
-	if err := os.WriteFile(path, formatted, 0o644); err != nil {
+	if err := replaceFile(path, formatted); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// replaceFile writes data to a temporary file beside path and renames it over
+// path, so a write that fails partway (a full disk) leaves the original
+// intact. Symlinks are followed, so the link stays and its target is replaced,
+// and the target's permissions are kept.
+func replaceFile(path string, data []byte) error {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // fails harmlessly once renamed
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), target)
 }
 
 func init() {

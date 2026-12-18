@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"filippo.io/age"
@@ -26,6 +27,12 @@ type renderOptions struct {
 }
 
 var renderOpts renderOptions
+
+// foldCaseDest makes the duplicate-destination check ignore letter case, as
+// the default filesystems on macOS and Windows do.
+// shortcut: decided by OS, not by the actual filesystem; a case-sensitive APFS
+// volume or a casefolded ext4 one gets the other OS's rule.
+var foldCaseDest = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 
 var renderCmd = &cobra.Command{
 	Use:   "render",
@@ -79,10 +86,14 @@ func runRender(stdout, stderr io.Writer, o renderOptions) error {
 			continue
 		}
 		dest := fsys.Resolve(tpl.Destination)
-		if other, ok := writers[dest]; ok {
+		key := dest
+		if foldCaseDest {
+			key = strings.ToLower(dest)
+		}
+		if other, ok := writers[key]; ok {
 			return fmt.Errorf("templates '%s' and '%s' both write %s", other, tpl.Name, dest)
 		}
-		writers[dest] = tpl.Name
+		writers[key] = tpl.Name
 		if err := fsys.Check(tpl.Source); err != nil {
 			return fmt.Errorf("template '%s' source: %w", tpl.Name, err)
 		}
@@ -140,7 +151,8 @@ func runHooks(stdout, stderr io.Writer, kind string, hooks []config.Hook, baseDi
 	}
 	if dryRun {
 		for _, h := range hooks {
-			fmt.Fprintf(stdout, "would run %s '%s': %s\n", kind, h.Name, strings.Join(h.Command, " "))
+			// Name only, as in a real run: dry-run previews often run in CI.
+			fmt.Fprintf(stdout, "would run %s '%s'\n", kind, h.Name)
 		}
 		return nil
 	}

@@ -117,7 +117,9 @@ change and exits non-zero — suitable for CI.
 ### `locals`
 
 A single block declaring named values. Locals can reference each other in any
-order; a dependency-ordered evaluation resolves them.
+order, as `local.<name>`; a dependency-ordered evaluation resolves them. The
+whole `local` object cannot be used inside `locals`, because jordplate could
+not tell which locals it needs first.
 
 ```hcl
 locals {
@@ -135,7 +137,7 @@ Each block produces one rendered file (or many, with `count` / `for_each`).
 template "name" {
   source      = "..."   # required: path to .j2 template
   destination = "..."   # required: output path
-  values      = { ... } # optional: data passed to the template (defaults to {})
+  values      = { ... } # optional: object whose keys become template variables (defaults to {})
   count       = N       # optional: produce N instances
   for_each    = MAP     # optional: produce one instance per key
   enabled     = true    # optional: render only when true (default: true)
@@ -151,8 +153,9 @@ leaves existing output untouched.
 
 #### `count`
 
-`count = N` produces N instances. Inside the block, `count.index` (0..N-1) is
-in scope for `source`, `destination`, `values`, and `enabled`.
+`count = N` produces N instances, up to 10,000. Inside the block,
+`count.index` (0..N-1) is in scope for `source`, `destination`, `values`, and
+`enabled`.
 
 ```hcl
 template "shard" {
@@ -208,13 +211,21 @@ data that only enabled instances have (for example `each.value.namespaces`
 when disabled entries omit it).
 
 No two enabled templates may write the same `destination`; that is an error
-rather than the last one silently winning.
+rather than the last one silently winning. On macOS and Windows, whose
+filesystems usually ignore letter case, `out/App.yaml` and `out/app.yaml`
+count as the same destination.
 
 ### `pre_hook` / `post_hook`
 
 External commands that run before (`pre_hook`) and after (`post_hook`) the
 template-rendering pass. Useful for fetching inputs, formatting outputs, or
 applying generated manifests.
+
+Hooks run after the whole config has been evaluated, so `file()`, `tryfile()`
+and the other functions in `locals` cannot see files a `pre_hook` writes: on a
+clean checkout `file()` fails, and `tryfile()` returns its default or data left
+by the previous run. Read fetched inputs from templates instead (as the
+`source` or through `{% include %}`), which are read after the `pre_hook`s run.
 
 ```hcl
 pre_hook "fetch_secrets" {
@@ -247,7 +258,8 @@ post_hook "apply" {
 **Execution gating**: hooks share the `--allow-exec` flag with the `exec()`
 function. Without `--allow-exec`, hooks are skipped with a notice on stderr —
 templates still render. With `--dry-run`, hooks are never executed; instead
-`would run <kind> '<name>': <cmd>` is printed for each.
+`would run <kind> '<name>'` is printed for each. As in a real run, only the
+name is shown, because commands can carry secrets into CI logs.
 
 ## Functions
 
@@ -259,7 +271,7 @@ templates still render. With `--dry-run`, hooks are never executed; instead
 | `file(path)` | Read file contents (errors if missing) |
 | `tryfile(path, default)` | Read file contents, return default if missing |
 | `fileexists(path)` | `true` if a regular file exists at `path` |
-| `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs |
+| `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs. Symlinked files are listed; symlinked directories are not entered |
 | `exec(cmd, args...)` | Run an external command in the config file's directory (like hooks) and return trimmed stdout. Disabled unless `--allow-exec` is passed |
 | `url_get(url)` | HTTP GET, returns response body. 10 s timeout; a body over 10 MiB is an error. Disabled unless `--allow-net` is passed |
 | `decrypt(ciphertext)` | Decrypt an ASCII-armored [age](https://age-encryption.org) value. Needs `--age-identity` or `--age-passphrase-file`; under `--dry-run` it returns `ENCRYPTED` instead. See [Encrypted values](#encrypted-values) |
@@ -433,8 +445,7 @@ in bash, give the other one a `<(...)`.
   One trailing newline is stripped from the passphrase file.
 - Without either flag, `decrypt()` fails.
 - `--dry-run` never decrypts and needs no key: each `decrypt()` call returns
-  `ENCRYPTED`, so previews and the hook commands they print show the
-  placeholder. Values that are not valid age armor, or whose age header is
+  `ENCRYPTED`, so previews show the placeholder. Values that are not valid age armor, or whose age header is
   damaged, still fail; damage further into a value only shows up when it is
   decrypted. An entire
   file encrypted as one value can be decrypted (`yamldecode(decrypt(file(...)))`)

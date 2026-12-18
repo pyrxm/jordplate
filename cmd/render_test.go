@@ -408,7 +408,7 @@ pre_hook "h" {
 		t.Fatalf("runRender: %v", err)
 	}
 	out := stdout.String()
-	for _, want := range []string{"hello ENCRYPTED", "would run pre_hook 'h': echo ENCRYPTED"} {
+	for _, want := range []string{"hello ENCRYPTED", "would run pre_hook 'h'\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout missing %q:\n%s", want, out)
 		}
@@ -536,5 +536,42 @@ func TestRunRender_ErrorsDoNotQuotePlaintext(t *testing.T) {
 				t.Errorf("error quotes the plaintext: %v", err)
 			}
 		})
+	}
+}
+
+func TestRunHooks_DryRunDoesNotEchoCommand(t *testing.T) {
+	// Dry-run previews often run in CI; like a real run, print only the name.
+	hooks := []config.Hook{{Name: "login", Command: []string{"docker", "login", "-p", "secret-token"}}}
+	var stdout, stderr bytes.Buffer
+	if err := runHooks(&stdout, &stderr, "pre_hook", hooks, t.TempDir(), true, true); err != nil {
+		t.Fatalf("runHooks: %v", err)
+	}
+	if got := stdout.String(); got != "would run pre_hook 'login'\n" {
+		t.Errorf("stdout = %q, want only the hook name", got)
+	}
+}
+
+func TestRunRender_DuplicateDestinationDifferentCase(t *testing.T) {
+	// On case-insensitive filesystems (macOS, Windows) these name one file,
+	// so the second template would silently overwrite the first.
+	old := foldCaseDest
+	foldCaseDest = true
+	t.Cleanup(func() { foldCaseDest = old })
+	proj, _ := renderFixture(t, `
+template "a" {
+  source      = "hello.j2"
+  destination = "out/App.txt"
+  values      = { who = "a" }
+}
+template "b" {
+  source      = "hello.j2"
+  destination = "out/app.txt"
+  values      = { who = "b" }
+}
+`)
+	var stdout, stderr bytes.Buffer
+	err := runRender(&stdout, &stderr, renderOptions{configPath: filepath.Join(proj, "jordplate.hcl")})
+	if err == nil || !strings.Contains(err.Error(), "'a' and 'b'") {
+		t.Fatalf("err = %v, want duplicate destination error naming 'a' and 'b'", err)
 	}
 }

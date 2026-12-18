@@ -276,16 +276,22 @@ func filesetFunc(g *fsguard.Guard) function.Function {
 			if err != nil {
 				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, explainRelative(g, root, err))
 			}
-			matches, err := doublestar.Glob(fsys, pattern, doublestar.WithFilesOnly())
+			// Following symlinked directories lists every file again under
+			// each link (current -> . gives current/current/...), so don't.
+			matches, err := doublestar.Glob(fsys, pattern, doublestar.WithFilesOnly(), doublestar.WithNoFollow())
 			if err != nil {
 				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, err)
 			}
-			if len(matches) == 0 {
-				return cty.SetValEmpty(cty.String), nil
-			}
 			vals := make([]cty.Value, 0, len(matches))
 			for _, m := range matches {
+				// WithNoFollow returns symlinks to directories as matches; drop them.
+				if fi, err := fs.Stat(fsys, m); err == nil && fi.IsDir() {
+					continue
+				}
 				vals = append(vals, cty.StringVal(filepath.ToSlash(m)))
+			}
+			if len(vals) == 0 {
+				return cty.SetValEmpty(cty.String), nil
 			}
 			return cty.SetVal(vals), nil
 		},
@@ -439,8 +445,9 @@ var indexFunc = function.New(&function.Spec{
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		list := args[0]
 		target := args[1]
-		if list.IsNull() || !list.CanIterateElements() {
-			return cty.NilVal, fmt.Errorf("index: first argument must be a list, set, or tuple")
+		// Maps, objects and sets have no positions, only sorted keys.
+		if ty := list.Type(); !ty.IsListType() && !ty.IsTupleType() {
+			return cty.NilVal, fmt.Errorf("index: first argument must be a list or tuple, got %s", ty.FriendlyName())
 		}
 		i := 0
 		for it := list.ElementIterator(); it.Next(); {
@@ -460,7 +467,7 @@ var alltrueFunc = function.New(&function.Spec{
 	Type:   function.StaticReturnType(cty.Bool),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		v := args[0]
-		if v.IsNull() || !v.CanIterateElements() {
+		if !v.CanIterateElements() {
 			return cty.NilVal, fmt.Errorf("alltrue: argument must be a list, set, or tuple")
 		}
 		for it := v.ElementIterator(); it.Next(); {
@@ -479,7 +486,7 @@ var anytrueFunc = function.New(&function.Spec{
 	Type:   function.StaticReturnType(cty.Bool),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		v := args[0]
-		if v.IsNull() || !v.CanIterateElements() {
+		if !v.CanIterateElements() {
 			return cty.NilVal, fmt.Errorf("anytrue: argument must be a list, set, or tuple")
 		}
 		for it := v.ElementIterator(); it.Next(); {
@@ -500,16 +507,20 @@ var transposeFunc = function.New(&function.Spec{
 	},
 	Type: function.StaticReturnType(cty.Map(cty.List(cty.String))),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		// cty rejects a null map before Impl runs, but not nulls nested inside it.
 		in := args[0]
-		if in.IsNull() {
-			return cty.NilVal, fmt.Errorf("transpose: input must not be null")
-		}
 		out := map[string][]string{}
 		for it := in.ElementIterator(); it.Next(); {
 			k, list := it.Element()
 			key := k.AsString()
+			if list.IsNull() {
+				return cty.NilVal, fmt.Errorf("transpose: list for key %q is null", key)
+			}
 			for it2 := list.ElementIterator(); it2.Next(); {
 				_, v := it2.Element()
+				if v.IsNull() {
+					return cty.NilVal, fmt.Errorf("transpose: list for key %q contains null", key)
+				}
 				out[v.AsString()] = append(out[v.AsString()], key)
 			}
 		}

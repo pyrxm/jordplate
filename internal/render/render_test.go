@@ -141,6 +141,18 @@ func TestRender_IncludeInsideConfigDir(t *testing.T) {
 	}
 }
 
+func TestRender_IncludeCycleIsAnError(t *testing.T) {
+	// Without a depth limit this overflows the stack and kills the process.
+	root := t.TempDir()
+	writeTpl(t, root, "b.j2", `{% include "a.j2" %}`)
+	tpl := writeTpl(t, root, "a.j2", `{% include "b.j2" %}`)
+
+	_, err := Render(guard(t, root, false), tpl, cty.EmptyObjectVal)
+	if err == nil || !strings.Contains(err.Error(), "nested more than") {
+		t.Fatalf("err = %v, want include depth error", err)
+	}
+}
+
 func TestRender_IncludeOutsideConfigDirRejected(t *testing.T) {
 	root, secret := includeFixture(t)
 	if err := os.Symlink(secret, filepath.Join(root, "partials", "link.j2")); err != nil {

@@ -22,10 +22,15 @@ jobs:
           go-version: stable
           cache: true
 
+      # test.yml does not run on tags, and this Go may be newer than CI last saw.
+      - run: go test -count=1 ./...
+
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: '~> v2'
+          # Exact version, so every release is built by a known goreleaser.
+          # Dependabot does not update this input: bump it by hand.
+          version: v2.20.6
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

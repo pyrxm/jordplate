@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,6 +280,8 @@ func TestLoad_CountInvalid(t *testing.T) {
 		{"negative", `count = -1`, "must be >= 0"},
 		{"non_integer", `count = 1.5`, "whole number"},
 		{"non_number", `count = "three"`, "must be a number"},
+		{"too_large", `count = 10001`, "at most 10000"},
+		{"huge", `count = 1e30`, "at most 10000"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -726,4 +729,55 @@ func equalSlice[T comparable](a, b []T) bool {
 		}
 	}
 	return true
+}
+
+func TestLoad_LocalsEvaluateInDeclarationOrder(t *testing.T) {
+	// Independent locals used to run in Go's random map order, so exec()
+	// side effects and the reported error changed from run to run.
+	dir := t.TempDir()
+	path := writeHCL(t, dir, fmt.Sprintf(`
+locals {
+  z = file("%[1]s/missing-z.txt")
+  a = file("%[1]s/missing-a.txt")
+}
+locals {
+  m = file("%[1]s/missing-m.txt")
+}
+`, filepath.ToSlash(dir)))
+	for i := 0; i < 20; i++ {
+		_, err := Load(path, Options{})
+		if err == nil || !strings.Contains(err.Error(), "missing-z.txt") {
+			t.Fatalf("run %d: err = %v, want the first declared local (z) to fail first", i, err)
+		}
+	}
+}
+
+func TestLoad_BareLocalInLocalsRejected(t *testing.T) {
+	// Dependencies are found through local.<name>; a bare `local` would be
+	// evaluated before the others exist and give a different result per run.
+	dir := t.TempDir()
+	hcl := `
+locals {
+  a   = 1
+  b   = 2
+  all = jsonencode(local)
+}
+`
+	_, err := Load(writeHCL(t, dir, hcl), Options{})
+	if err == nil || !strings.Contains(err.Error(), "local.<name>") {
+		t.Fatalf("err = %v, want an error telling to use local.<name>", err)
+	}
+}
+
+func TestLoad_TemplateValuesMustBeObject(t *testing.T) {
+	// Template variables come from the keys of values; a list or string has
+	// none, and used to be hidden under an undocumented {{ values }}.
+	for _, v := range []string{`["a"]`, `"x"`} {
+		dir := t.TempDir()
+		hcl := "template \"t\" {\n  source      = \"x\"\n  destination = \"y\"\n  values      = " + v + "\n}\n"
+		_, err := Load(writeHCL(t, dir, hcl), Options{})
+		if err == nil || !strings.Contains(err.Error(), "values must be an object") {
+			t.Errorf("values = %s: err = %v, want 'values must be an object'", v, err)
+		}
+	}
 }
