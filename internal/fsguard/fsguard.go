@@ -30,6 +30,10 @@ func (e *OutsideError) Error() string {
 
 func (e *OutsideError) Unwrap() error { return e.Err }
 
+// ErrGitDir reports a write into a .git directory, where a config could make
+// git run commands (core.fsmonitor in .git/config, hooks) without --allow-exec.
+var ErrGitDir = errors.New("refusing to write inside a .git directory (pass --allow-any-path to permit)")
+
 // Guard mediates file access for a single render run. Relative paths passed to
 // its methods are resolved against Dir().
 type Guard struct {
@@ -66,9 +70,6 @@ func (g *Guard) Close() error {
 
 // Dir returns the absolute config directory.
 func (g *Guard) Dir() string { return g.dir }
-
-// Confined reports whether the Guard restricts access to Dir().
-func (g *Guard) Confined() bool { return g.root != nil }
 
 // Resolve returns p as a clean absolute path, joining it onto Dir() if it is
 // relative. It performs no confinement check.
@@ -149,6 +150,9 @@ func (g *Guard) WriteFile(p string, data []byte, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
+	if hasGitPart(r) {
+		return fmt.Errorf("%s: %w", p, ErrGitDir)
+	}
 	dir := filepath.Dir(r)
 	if err := g.root.MkdirAll(dir, 0o755); err != nil {
 		// Go 1.26 reports a symlinked directory that escapes the root as
@@ -161,7 +165,59 @@ func (g *Guard) WriteFile(p string, data []byte, perm fs.FileMode) error {
 		}
 		return g.wrap(p, err)
 	}
+	// A symlink can still lead into .git. Create the file without truncating
+	// it, so os.Root has followed every symlink and EvalSymlinks can report
+	// where the file really is, and refuse before anything there changes.
+	_, statErr := g.root.Stat(r)
+	f, err := g.root.OpenFile(r, os.O_WRONLY|os.O_CREATE, perm)
+	if err != nil {
+		return g.wrap(p, err)
+	}
+	f.Close()
+	if err := g.refuseGitTarget(p, r, errors.Is(statErr, fs.ErrNotExist)); err != nil {
+		return err
+	}
 	return g.wrap(p, g.root.WriteFile(r, data, perm))
+}
+
+// refuseGitTarget returns ErrGitDir if the existing file r really lives inside
+// a .git directory once symlinks are followed. created means this write made
+// the file, so it is removed again.
+func (g *Guard) refuseGitTarget(p, r string, created bool) error {
+	realRoot, err := filepath.EvalSymlinks(g.dir)
+	if err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(g.dir, r))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil {
+		return err
+	}
+	if !hasGitPart(rel) {
+		return nil
+	}
+	if created {
+		os.Remove(real)
+	}
+	return fmt.Errorf("%s: %w", p, ErrGitDir)
+}
+
+// hasGitPart reports whether any element of rel names a .git directory or
+// file, including spellings that case-insensitive (macOS, Windows) and NTFS
+// filesystems treat as .git: other letter case, trailing dots or spaces, and
+// the 8.3 short name.
+// shortcut: HFS+ ignorable-Unicode spellings (".g‌it") are not caught; add them if HFS+ volumes matter.
+func hasGitPart(rel string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		part = strings.TrimRight(part, ". ")
+		if strings.EqualFold(part, ".git") || strings.EqualFold(part, "git~1") {
+			return true
+		}
+	}
+	return false
 }
 
 // FS returns a filesystem rooted at directory p. For a confined Guard the

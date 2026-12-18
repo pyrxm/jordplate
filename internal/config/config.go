@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"filippo.io/age"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/pyrxm/jordplate/internal/fsguard"
@@ -26,6 +27,13 @@ type Options struct {
 	// FS mediates file(), tryfile(), fileexists() and fileset(). When nil,
 	// Load confines them to the directory containing the config file.
 	FS *fsguard.Guard
+
+	// AgeIdentities are the identities decrypt() tries; nil makes decrypt()
+	// fail outside dry-run.
+	AgeIdentities []age.Identity
+
+	// DryRun makes decrypt() return a placeholder instead of decrypting.
+	DryRun bool
 }
 
 // Config is the fully-evaluated jordplate configuration.
@@ -160,7 +168,11 @@ func evaluateLocals(blocks hcl.Blocks, funcs map[string]function.Function) (map[
 			if _, exists := raw[name]; exists {
 				return nil, fmt.Errorf("local %q declared more than once", name)
 			}
-			raw[name] = rawAttr{attr: attr, raw: localDeps(attr.Expr.Variables())}
+			deps, err := localDeps(attr.Expr.Variables())
+			if err != nil {
+				return nil, fmt.Errorf("local %q: %w", name, err)
+			}
+			raw[name] = rawAttr{attr: attr, raw: deps}
 		}
 	}
 	// Filter deps to only locals that are actually declared. References to
@@ -176,10 +188,21 @@ func evaluateLocals(blocks hcl.Blocks, funcs map[string]function.Function) (map[
 		pending[name] = pendingAttr{attr: r.attr, deps: filtered}
 	}
 
+	// Walk locals in declaration order, not map order, so exec() side effects
+	// and the first error reported are the same on every run.
+	order := make([]string, 0, len(pending))
+	for name := range pending {
+		order = append(order, name)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return pending[order[i]].attr.Range.Start.Byte < pending[order[j]].attr.Range.Start.Byte
+	})
+
 	for len(pending) > 0 {
 		progress := false
-		for name, p := range pending {
-			if !depsResolved(p.deps, resolved) {
+		for _, name := range order {
+			p, ok := pending[name]
+			if !ok || !depsResolved(p.deps, resolved) {
 				continue
 			}
 			evalCtx := &hcl.EvalContext{
@@ -222,7 +245,24 @@ func evaluateTemplates(blocks hcl.Blocks, evalCtx *hcl.EvalContext) ([]Template,
 		}
 
 		for _, iter := range iters {
-			t := Template{Name: iter.name}
+			// enabled comes first and a disabled instance stops there, so its
+			// other attributes may use data only enabled instances have, and
+			// their function calls (exec, url_get, file) do not run.
+			t := Template{Name: iter.name, Enabled: true, Values: cty.EmptyObjectVal}
+			if attr, ok := content.Attributes["enabled"]; ok {
+				val, diags := attr.Expr.Value(iter.ctx)
+				if diags.HasErrors() {
+					return nil, diags
+				}
+				if val.IsNull() || val.Type() != cty.Bool {
+					return nil, fmt.Errorf("template '%s': enabled must be a boolean", iter.name)
+				}
+				t.Enabled = val.True()
+			}
+			if !t.Enabled {
+				templates = append(templates, t)
+				continue
+			}
 			if err := evalString(content.Attributes["source"], iter.ctx, &t.Source); err != nil {
 				return nil, fmt.Errorf("template %q: %w", iter.name, err)
 			}
@@ -234,20 +274,11 @@ func evaluateTemplates(blocks hcl.Blocks, evalCtx *hcl.EvalContext) ([]Template,
 				if diags.HasErrors() {
 					return nil, diags
 				}
+				// Its keys become the template's variables.
+				if !val.IsNull() && !val.Type().IsObjectType() && !val.Type().IsMapType() {
+					return nil, fmt.Errorf("template %q: values must be an object, got %s", iter.name, val.Type().FriendlyName())
+				}
 				t.Values = val
-			} else {
-				t.Values = cty.EmptyObjectVal
-			}
-			t.Enabled = true
-			if attr, ok := content.Attributes["enabled"]; ok {
-				val, diags := attr.Expr.Value(iter.ctx)
-				if diags.HasErrors() {
-					return nil, diags
-				}
-				if val.IsNull() || val.Type() != cty.Bool {
-					return nil, fmt.Errorf("template '%s': enabled must be a boolean", iter.name)
-				}
-				t.Enabled = val.True()
 			}
 			templates = append(templates, t)
 		}
@@ -409,6 +440,11 @@ func planIterations(label string, attrs hcl.Attributes, baseCtx *hcl.EvalContext
 		if n < 0 {
 			return nil, fmt.Errorf("template %q: count must be >= 0", label)
 		}
+		// A typo like 1e30 must be an error, not a crash or an out-of-memory.
+		const maxCount = 10000
+		if n > maxCount {
+			return nil, fmt.Errorf("template %q: count must be at most %d", label, maxCount)
+		}
 		iters := make([]iteration, 0, n)
 		for i := int64(0); i < n; i++ {
 			child := baseCtx.NewChild()
@@ -435,7 +471,11 @@ func planIterations(label string, attrs hcl.Attributes, baseCtx *hcl.EvalContext
 	ty := val.Type()
 
 	switch {
-	case ty.IsMapType() || ty.IsObjectType():
+	case ty.IsSetType() && !ty.ElementType().Equals(cty.String):
+		return nil, fmt.Errorf("template %q: for_each set must contain only strings, got set of %s", label, ty.ElementType().FriendlyName())
+
+	case ty.IsMapType() || ty.IsObjectType() || ty.IsSetType():
+		// A set's iterator yields each element as both key and value.
 		type kv struct {
 			k string
 			v cty.Value
@@ -462,32 +502,6 @@ func planIterations(label string, attrs hcl.Attributes, baseCtx *hcl.EvalContext
 		}
 		return iters, nil
 
-	case ty.IsSetType():
-		if !ty.ElementType().Equals(cty.String) {
-			return nil, fmt.Errorf("template %q: for_each set must contain only strings, got set of %s", label, ty.ElementType().FriendlyName())
-		}
-		keys := make([]string, 0, val.LengthInt())
-		for it := val.ElementIterator(); it.Next(); {
-			_, v := it.Element()
-			keys = append(keys, v.AsString())
-		}
-		sort.Strings(keys)
-		iters := make([]iteration, 0, len(keys))
-		for _, k := range keys {
-			child := baseCtx.NewChild()
-			child.Variables = map[string]cty.Value{
-				"each": cty.ObjectVal(map[string]cty.Value{
-					"key":   cty.StringVal(k),
-					"value": cty.StringVal(k),
-				}),
-			}
-			iters = append(iters, iteration{
-				name: fmt.Sprintf("%s[%q]", label, k),
-				ctx:  child,
-			})
-		}
-		return iters, nil
-
 	default:
 		return nil, fmt.Errorf("template %q: for_each must be a map, object, or set of strings, got %s", label, ty.FriendlyName())
 	}
@@ -498,24 +512,34 @@ func evalString(attr *hcl.Attribute, ctx *hcl.EvalContext, out *string) error {
 	if diags.HasErrors() {
 		return diags
 	}
-	if val.Type() != cty.String {
+	if val.IsNull() || val.Type() != cty.String {
 		return fmt.Errorf("%s must be a string", attr.Name)
 	}
 	*out = val.AsString()
 	return nil
 }
 
-func localDeps(traversals []hcl.Traversal) []string {
+func localDeps(traversals []hcl.Traversal) ([]string, error) {
 	var deps []string
 	for _, t := range traversals {
-		if t.RootName() != "local" || len(t) < 2 {
+		if t.RootName() != "local" {
 			continue
 		}
-		if step, ok := t[1].(hcl.TraverseAttr); ok {
+		// A bare `local` (or local[<expression>]) hides which locals it
+		// needs, so it could be evaluated before they exist.
+		if len(t) < 2 {
+			return nil, fmt.Errorf(`refer to other locals as local.<name>; the whole "local" object cannot be used inside locals`)
+		}
+		switch step := t[1].(type) {
+		case hcl.TraverseAttr: // local.name
 			deps = append(deps, step.Name)
+		case hcl.TraverseIndex: // local["name"]
+			if step.Key.Type() == cty.String {
+				deps = append(deps, step.Key.AsString())
+			}
 		}
 	}
-	return deps
+	return deps, nil
 }
 
 func depsResolved(deps []string, resolved map[string]cty.Value) bool {

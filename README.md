@@ -88,6 +88,10 @@ jordplate render [flags]
       --allow-net        allow url_get() to make HTTP requests
       --allow-any-path   allow template paths, includes and file functions to reach
                          outside the config file's directory
+      --age-identity FILE
+                         age identity file for decrypt() (key pairs); repeatable
+      --age-passphrase-file FILE
+                         file containing the passphrase for decrypt()
 ```
 
 Source/destination paths in the config are resolved relative to the directory
@@ -113,7 +117,9 @@ change and exits non-zero — suitable for CI.
 ### `locals`
 
 A single block declaring named values. Locals can reference each other in any
-order; a dependency-ordered evaluation resolves them.
+order, as `local.<name>`; a dependency-ordered evaluation resolves them. The
+whole `local` object cannot be used inside `locals`, because jordplate could
+not tell which locals it needs first.
 
 ```hcl
 locals {
@@ -131,7 +137,7 @@ Each block produces one rendered file (or many, with `count` / `for_each`).
 template "name" {
   source      = "..."   # required: path to .j2 template
   destination = "..."   # required: output path
-  values      = { ... } # optional: data passed to the template (defaults to {})
+  values      = { ... } # optional: object whose keys become template variables (defaults to {})
   count       = N       # optional: produce N instances
   for_each    = MAP     # optional: produce one instance per key
   enabled     = true    # optional: render only when true (default: true)
@@ -141,12 +147,15 @@ template "name" {
 `source` and `destination` are paths relative to the HCL config file's
 directory. Both must resolve inside that directory (absolute paths, `..` and
 symlinks that lead outside are rejected) unless `--allow-any-path` is passed.
-Every template's paths are checked before any hook runs or any file is written.
+Every template's paths are checked before any hook runs or any file is written,
+and every template is rendered before any file is written, so a template error
+leaves existing output untouched.
 
 #### `count`
 
-`count = N` produces N instances. Inside the block, `count.index` (0..N-1) is
-in scope for `source`, `destination`, `values`, and `enabled`.
+`count = N` produces N instances, up to 10,000. Inside the block,
+`count.index` (0..N-1) is in scope for `source`, `destination`, `values`, and
+`enabled`.
 
 ```hcl
 template "shard" {
@@ -196,11 +205,27 @@ template "shard" {
 }
 ```
 
+`enabled` is evaluated first. For a disabled instance, `source`,
+`destination` and `values` are not evaluated at all, so they may reference
+data that only enabled instances have (for example `each.value.namespaces`
+when disabled entries omit it).
+
+No two enabled templates may write the same `destination`; that is an error
+rather than the last one silently winning. On macOS and Windows, whose
+filesystems usually ignore letter case, `out/App.yaml` and `out/app.yaml`
+count as the same destination.
+
 ### `pre_hook` / `post_hook`
 
 External commands that run before (`pre_hook`) and after (`post_hook`) the
 template-rendering pass. Useful for fetching inputs, formatting outputs, or
 applying generated manifests.
+
+Hooks run after the whole config has been evaluated, so `file()`, `tryfile()`
+and the other functions in `locals` cannot see files a `pre_hook` writes: on a
+clean checkout `file()` fails, and `tryfile()` returns its default or data left
+by the previous run. Read fetched inputs from templates instead (as the
+`source` or through `{% include %}`), which are read after the `pre_hook`s run.
 
 ```hcl
 pre_hook "fetch_secrets" {
@@ -224,14 +249,17 @@ post_hook "apply" {
   cycles are rejected at load time.
 - Hooks see `local.*` and any other top-level evaluation context, so commands
   can be parameterised: `command = ["echo", local.app_name]`.
-- Hook stdout/stderr are streamed live. The first hook that exits non-zero
+- Hook stdout/stderr are streamed live. Before each hook runs, only its name
+  is printed (`running pre_hook 'fetch_secrets'`), not its command, since
+  commands can carry secrets into CI logs. The first hook that exits non-zero
   aborts the run.
 - Working directory is the directory containing the HCL config file.
 
 **Execution gating**: hooks share the `--allow-exec` flag with the `exec()`
 function. Without `--allow-exec`, hooks are skipped with a notice on stderr —
 templates still render. With `--dry-run`, hooks are never executed; instead
-`would run <kind> '<name>': <cmd>` is printed for each.
+`would run <kind> '<name>'` is printed for each. As in a real run, only the
+name is shown, because commands can carry secrets into CI logs.
 
 ## Functions
 
@@ -243,9 +271,10 @@ templates still render. With `--dry-run`, hooks are never executed; instead
 | `file(path)` | Read file contents (errors if missing) |
 | `tryfile(path, default)` | Read file contents, return default if missing |
 | `fileexists(path)` | `true` if a regular file exists at `path` |
-| `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs |
-| `exec(cmd, args...)` | Run an external command and return trimmed stdout. Disabled unless `--allow-exec` is passed |
-| `url_get(url)` | HTTP GET, returns response body. 10 s timeout, body capped at 10 MiB. Disabled unless `--allow-net` is passed |
+| `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs. Symlinked files are listed; symlinked directories are not entered |
+| `exec(cmd, args...)` | Run an external command in the config file's directory (like hooks) and return trimmed stdout. Disabled unless `--allow-exec` is passed |
+| `url_get(url)` | HTTP GET, returns response body. 10 s timeout; a body over 10 MiB is an error. Disabled unless `--allow-net` is passed |
+| `decrypt(ciphertext)` | Decrypt an ASCII-armored [age](https://age-encryption.org) value. Needs `--age-identity` or `--age-passphrase-file`; under `--dry-run` it returns `ENCRYPTED` instead. See [Encrypted values](#encrypted-values) |
 
 `file`, `tryfile`, `fileexists` and `fileset` resolve relative paths against
 the **working directory** (unlike template `source`/`destination`, which are
@@ -341,11 +370,100 @@ producing an empty string, so typos surface immediately at render time.
 sources, must stay inside the config file's directory unless `--allow-any-path`
 is passed.
 
+## Encrypted values
+
+Secrets can be committed encrypted with [age](https://age-encryption.org) and
+decrypted only when jordplate renders, for example in a container entrypoint
+that writes a config file for the application. The repository and the image
+hold ciphertext; plaintext exists only in the rendered files. A runnable
+example, with a throwaway demo key, is in
+[`examples/encrypted`](examples/encrypted/jordplate.hcl).
+
+Encrypt each value separately, in ASCII armor (`-a`), to the public key (or
+with a passphrase, `-p`):
+
+```sh
+printf '%s' "$DB_PASSWORD" | age -a -r "$AGE_RECIPIENT"   # your public key, age1...
+```
+
+Use `printf '%s'`, not `echo`: `echo` adds a newline, and `decrypt()` returns
+the plaintext exactly, newline included.
+
+Keep the values in a YAML file as block scalars and decrypt them in a `for`
+expression, or inline them with an indented heredoc:
+
+```yaml
+# secrets.yaml
+db_password: |
+  -----BEGIN AGE ENCRYPTED FILE-----
+  YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBmZ3R...
+  -----END AGE ENCRYPTED FILE-----
+```
+
+```hcl
+locals {
+  secrets = { for k, v in yamldecode(file("secrets.yaml")) : k => decrypt(v) }
+
+  api_key = decrypt(<<-EOT
+    -----BEGIN AGE ENCRYPTED FILE-----
+    YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBmZ3R...
+    -----END AGE ENCRYPTED FILE-----
+    EOT
+  )
+}
+```
+
+Render with the private key, or a file containing the passphrase:
+
+```sh
+jordplate render --age-identity /mnt/secrets-store/age-key
+jordplate render --age-passphrase-file /run/secrets/age-passphrase
+```
+
+To take the key or passphrase from an environment variable, pass it on
+standard input. Copy it into an unexported shell variable first, so the
+config's `env()`, `exec()` and hooks cannot see it:
+
+```sh
+pw=$AGE_PASSPHRASE; unset AGE_PASSPHRASE
+printf '%s' "$pw" | jordplate render --age-passphrase-file /dev/stdin
+
+key=$AGE_KEY; unset AGE_KEY
+printf '%s\n' "$key" | jordplate render --age-identity /dev/stdin
+
+# bash: process substitution leaves standard input free
+jordplate render --age-passphrase-file <(printf '%s' "$pw")
+```
+
+Standard input can only be read once, so only one flag can use `/dev/stdin`;
+in bash, give the other one a `<(...)`.
+
+- Both flags read their file from any path (such as a Kubernetes CSI secrets
+  mount), since they come from whoever runs jordplate, not from the config.
+  During a key rotation, pass `--age-identity` once per key file, or put
+  several keys in one file.
+  One trailing newline is stripped from the passphrase file.
+- Without either flag, `decrypt()` fails.
+- `--dry-run` never decrypts and needs no key: each `decrypt()` call returns
+  `ENCRYPTED`, so previews show the placeholder. Values that are not valid age armor, or whose age header is
+  damaged, still fail; damage further into a value only shows up when it is
+  decrypted. An entire
+  file encrypted as one value can be decrypted (`yamldecode(decrypt(file(...)))`)
+  but not previewed, because dry-run cannot see its structure.
+- Prefer key pairs when there are many values: age deliberately makes each
+  passphrase-encrypted value expensive to decrypt (about 1 s and 256 MB).
+- Rendered files contain the plaintext and are written with mode 0644.
+- Known limits: secrets that are not valid UTF-8 are rejected (base64-encode
+  binary secrets first); non-ASCII secrets may be NFC-normalized; and an error
+  from something that consumes a decrypted value, such as `yamldecode`, or a
+  secret used as a file path (`file()`, `{% include %}`), can quote part of it.
+
 ## Security
 
 Treat a jordplate config and its templates like a script: review configs from
 untrusted sources (pull requests, third-party repositories) before rendering
-them, and never pass an `--allow-*` flag for a config you have not reviewed.
+them, and never pass an `--allow-*` or `--age-*` flag for a config you have not
+reviewed.
 
 Without any flags, jordplate limits what a config can do:
 
@@ -355,8 +473,10 @@ Without any flags, jordplate limits what a config can do:
 | Read files inside the config directory (template sources, includes, `file()`, `tryfile()`, `fileexists()`, `fileset()`) | allowed | — |
 | Write rendered files inside the config directory | allowed | — |
 | Read or write files anywhere else | **blocked** | `--allow-any-path` |
+| Write into a `.git` directory (even inside the config directory) | **blocked** | `--allow-any-path` |
 | Make HTTP requests (`url_get()`) | **blocked** | `--allow-net` |
 | Run commands (`exec()`, `pre_hook`, `post_hook`) | **blocked** | `--allow-exec` |
+| Decrypt age values (`decrypt()`) | needs a key | `--age-identity` / `--age-passphrase-file` |
 
 "The config directory" is the directory containing the HCL file. Confinement
 uses Go's [`os.Root`](https://pkg.go.dev/os#Root): absolute paths, `..`
@@ -371,13 +491,15 @@ What the defaults do **not** protect against:
   secrets, and a config can write the values into rendered files. Review
   rendered output from an untrusted config before committing or publishing it.
 - **Files inside the config directory.** A config can overwrite anything in
-  its own directory tree. If the config sits at a repository root, that
-  includes files other tools execute, such as `.git/hooks/*` (which is not
-  tracked, so `git diff` will not show it), CI workflows and Makefiles. Keep
-  configs you do not control in a dedicated subdirectory.
+  its own directory tree except `.git` directories (writes there, including
+  through symlinks, are refused because `.git/config` and hooks can make git
+  run commands). If the config sits at a repository root, that still includes
+  files other tools execute, such as CI workflows, Makefiles and `.envrc`.
+  Keep configs you do not control in a dedicated subdirectory.
 - **`--dry-run` is not a sandbox.** It skips hooks and file writes, but still
-  evaluates every HCL expression, including `env()`, file reads and (if
-  enabled) `exec()` and `url_get()`.
+  evaluates every HCL expression (except inside disabled template
+  instances), including `env()`, file reads and (if enabled) `exec()` and
+  `url_get()`.
 
 ## License
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,29 @@ template "t" {
 	}
 	if got := cfg.Locals["image"].AsString(); got != "svc:v1" {
 		t.Errorf("image = %q, want svc:v1", got)
+	}
+}
+
+func TestLoad_LocalsIndexReference(t *testing.T) {
+	// b is only ready after c and d, so a is evaluated too early unless
+	// local["b"] counts as a dependency. Evaluation order is random, hence
+	// the repeats.
+	hcl := `
+locals {
+  a = local["b"]
+  b = local.c
+  c = local.d
+  d = "x"
+}
+`
+	for range 10 {
+		cfg, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := cfg.Locals["a"].AsString(); got != "x" {
+			t.Fatalf("a = %q, want x", got)
+		}
 	}
 }
 
@@ -256,6 +280,8 @@ func TestLoad_CountInvalid(t *testing.T) {
 		{"negative", `count = -1`, "must be >= 0"},
 		{"non_integer", `count = 1.5`, "whole number"},
 		{"non_number", `count = "three"`, "must be a number"},
+		{"too_large", `count = 10001`, "at most 10000"},
+		{"huge", `count = 1e30`, "at most 10000"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +346,36 @@ template "region" {
 		v := ToGo(got.Values).(map[string]any)
 		if v["replicas"] != w.replicas {
 			t.Errorf("templates[%d].values.replicas = %v, want %d", i, v["replicas"], w.replicas)
+		}
+	}
+}
+
+func TestLoad_ForEachSet(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"b.j2", "a.j2"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hcl := `
+template "t" {
+  for_each    = fileset("` + filepath.ToSlash(dir) + `", "*.j2")
+  source      = each.key
+  destination = "out/${each.value}"
+}
+`
+	cfg, err := Load(writeHCL(t, dir, hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Sorted, with each.key == each.value.
+	want := [][2]string{{`t["a.j2"]`, "out/a.j2"}, {`t["b.j2"]`, "out/b.j2"}}
+	if len(cfg.Templates) != len(want) {
+		t.Fatalf("got %d templates, want %d", len(cfg.Templates), len(want))
+	}
+	for i, w := range want {
+		if got := cfg.Templates[i]; got.Name != w[0] || got.Destination != w[1] {
+			t.Errorf("templates[%d] = %q -> %q, want %q -> %q", i, got.Name, got.Destination, w[0], w[1])
 		}
 	}
 }
@@ -414,6 +470,32 @@ template "shard" {
 	}
 }
 
+func TestLoad_DisabledInstanceNotEvaluated(t *testing.T) {
+	// "old" has no namespaces, so its values would fail if evaluated.
+	hcl := `
+locals {
+  clusters = {
+    prod = { enabled = true, namespaces = ["a"] }
+    old  = { enabled = false }
+  }
+}
+template "c" {
+  for_each    = local.clusters
+  enabled     = each.value.enabled
+  source      = "x.j2"
+  destination = "out/${each.key}"
+  values      = { ns = each.value.namespaces }
+}
+`
+	cfg, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Templates) != 2 || cfg.Templates[0].Enabled || !cfg.Templates[1].Enabled {
+		t.Errorf("templates = %+v, want c[\"old\"] disabled, c[\"prod\"] enabled", cfg.Templates)
+	}
+}
+
 func TestLoad_EnabledNotBool(t *testing.T) {
 	dir := t.TempDir()
 	hcl := `
@@ -439,6 +521,26 @@ func TestLoad_MissingRequiredAttribute(t *testing.T) {
 	_, err := Load(writeHCL(t, dir, hcl), Options{})
 	if err == nil {
 		t.Fatal("expected error for missing required attribute, got nil")
+	}
+}
+
+func TestLoad_NullPathIsError(t *testing.T) {
+	for attr, hcl := range map[string]string{
+		"source": `
+template "t" {
+  source      = true ? null : "x.j2"
+  destination = "x.out"
+}`,
+		"destination": `
+template "t" {
+  source      = "x.j2"
+  destination = true ? null : "x.out"
+}`,
+	} {
+		_, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+		if err == nil || !strings.Contains(err.Error(), attr+" must be a string") {
+			t.Errorf("%s = null: err = %v, want %q", attr, err, attr+" must be a string")
+		}
 	}
 }
 
@@ -627,4 +729,55 @@ func equalSlice[T comparable](a, b []T) bool {
 		}
 	}
 	return true
+}
+
+func TestLoad_LocalsEvaluateInDeclarationOrder(t *testing.T) {
+	// Independent locals used to run in Go's random map order, so exec()
+	// side effects and the reported error changed from run to run.
+	dir := t.TempDir()
+	path := writeHCL(t, dir, fmt.Sprintf(`
+locals {
+  z = file("%[1]s/missing-z.txt")
+  a = file("%[1]s/missing-a.txt")
+}
+locals {
+  m = file("%[1]s/missing-m.txt")
+}
+`, filepath.ToSlash(dir)))
+	for i := 0; i < 20; i++ {
+		_, err := Load(path, Options{})
+		if err == nil || !strings.Contains(err.Error(), "missing-z.txt") {
+			t.Fatalf("run %d: err = %v, want the first declared local (z) to fail first", i, err)
+		}
+	}
+}
+
+func TestLoad_BareLocalInLocalsRejected(t *testing.T) {
+	// Dependencies are found through local.<name>; a bare `local` would be
+	// evaluated before the others exist and give a different result per run.
+	dir := t.TempDir()
+	hcl := `
+locals {
+  a   = 1
+  b   = 2
+  all = jsonencode(local)
+}
+`
+	_, err := Load(writeHCL(t, dir, hcl), Options{})
+	if err == nil || !strings.Contains(err.Error(), "local.<name>") {
+		t.Fatalf("err = %v, want an error telling to use local.<name>", err)
+	}
+}
+
+func TestLoad_TemplateValuesMustBeObject(t *testing.T) {
+	// Template variables come from the keys of values; a list or string has
+	// none, and used to be hidden under an undocumented {{ values }}.
+	for _, v := range []string{`["a"]`, `"x"`} {
+		dir := t.TempDir()
+		hcl := "template \"t\" {\n  source      = \"x\"\n  destination = \"y\"\n  values      = " + v + "\n}\n"
+		_, err := Load(writeHCL(t, dir, hcl), Options{})
+		if err == nil || !strings.Contains(err.Error(), "values must be an object") {
+			t.Errorf("values = %s: err = %v, want 'values must be an object'", v, err)
+		}
+	}
 }

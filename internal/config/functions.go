@@ -37,7 +37,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"env":        envFunc,
 		"file":       fileFunc(opts.FS),
 		"tryfile":    tryFileFunc(opts.FS),
-		"exec":       execFunc(opts.AllowExec),
+		"exec":       execFunc(opts.AllowExec, opts.FS.Dir()),
 		"try":        tryfunc.TryFunc,
 		"can":        tryfunc.CanFunc,
 		"upper":      stdlib.UpperFunc,
@@ -52,7 +52,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"yamldecode": ctyyaml.YAMLDecodeFunc,
 		"format":     stdlib.FormatFunc,
 		"concat":     stdlib.ConcatFunc,
-		"length":     stdlib.LengthFunc,
+		"length":     lengthFunc,
 		"keys":       stdlib.KeysFunc,
 		"values":     stdlib.ValuesFunc,
 		"merge":      stdlib.MergeFunc,
@@ -96,24 +96,17 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"sha512":       sha512Func,
 
 		"url_get": urlGetFunc(opts.AllowNet),
+		"decrypt": decryptFunc(opts.AgeIdentities, opts.DryRun),
 		"type":    typeFunc,
 
 		"get_platform": getPlatformFunc,
 	}
 }
 
-// deepMergeOptKeys lists the keys recognised inside a trailing options object
-// passed to deep_merge(). Any object whose keys are all in this set is treated
-// as options rather than as another map to merge.
-var deepMergeOptKeys = map[string]bool{
-	"append_slices":     true,
-	"merge_slice_items": true,
-}
-
 // deep_merge(opts?, maps...) -> object. Deeply merges objects/maps; later
 // values win. The first argument is optionally an object whose keys are all
-// in deepMergeOptKeys — if so, it is interpreted as flags rather than as a
-// map to merge. Putting opts first lets callers expand a list of maps with
+// option names below with bool values — if so, it is interpreted as flags
+// rather than as a map to merge. Putting opts first lets callers expand a list of maps with
 // HCL's ... operator without conflicting with the opts argument.
 //
 //	append_slices     - concatenate slices instead of replacing.
@@ -132,9 +125,11 @@ var deepMergeFunc = function.New(&function.Spec{
 		return cty.DynamicPseudoType, nil
 	},
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-		maps, opts, err := splitDeepMergeArgs(args)
-		if err != nil {
-			return cty.NilVal, err
+		maps, opts := args, deepMergeOpts{}
+		if len(args) > 0 {
+			if o, ok := parseDeepMergeOpts(args[0]); ok {
+				maps, opts = args[1:], o
+			}
 		}
 		if len(maps) == 0 {
 			return cty.EmptyObjectVal, nil
@@ -167,64 +162,28 @@ type deepMergeOpts struct {
 	mergeSliceItems bool
 }
 
-// splitDeepMergeArgs separates a leading options object (if any) from the
-// list of maps to merge. An argument is treated as options when it is a
-// non-null object/map whose keys are all in deepMergeOptKeys. Empty {} also
-// counts as an (empty) options object.
-func splitDeepMergeArgs(args []cty.Value) ([]cty.Value, deepMergeOpts, error) {
-	var opts deepMergeOpts
-	if len(args) == 0 {
-		return nil, opts, nil
-	}
-	if isDeepMergeOpts(args[0]) {
-		o, err := parseDeepMergeOpts(args[0])
-		if err != nil {
-			return nil, opts, err
-		}
-		return args[1:], o, nil
-	}
-	return args, opts, nil
-}
-
-func isDeepMergeOpts(v cty.Value) bool {
-	if v.IsNull() {
-		return false
-	}
-	ty := v.Type()
-	if !(ty.IsObjectType() || ty.IsMapType()) {
-		return false
-	}
-	if v.LengthInt() == 0 {
-		// Treat empty {} as an explicit "no options" sentinel rather than as
-		// an empty map to merge; merging {} is a no-op anyway.
-		return true
+// parseDeepMergeOpts reports whether v is a deep_merge options object: a
+// non-null object/map whose keys are all option names with bool values.
+// Empty {} counts as "no options"; merging {} is a no-op anyway.
+func parseDeepMergeOpts(v cty.Value) (o deepMergeOpts, ok bool) {
+	if v.IsNull() || !(v.Type().IsObjectType() || v.Type().IsMapType()) {
+		return o, false
 	}
 	for it := v.ElementIterator(); it.Next(); {
 		k, val := it.Element()
-		if !deepMergeOptKeys[k.AsString()] {
-			return false
-		}
 		if val.IsNull() || val.Type() != cty.Bool {
-			return false
+			return o, false
 		}
-	}
-	return true
-}
-
-func parseDeepMergeOpts(v cty.Value) (deepMergeOpts, error) {
-	var o deepMergeOpts
-	for it := v.ElementIterator(); it.Next(); {
-		k, val := it.Element()
 		switch k.AsString() {
 		case "append_slices":
 			o.appendSlices = val.True()
 		case "merge_slice_items":
 			o.mergeSliceItems = val.True()
 		default:
-			return o, fmt.Errorf("deep_merge: unknown option %q", k.AsString())
+			return o, false
 		}
 	}
-	return o, nil
+	return o, true
 }
 
 // coalesce(args...) -> first arg that is neither null nor an empty string
@@ -237,18 +196,7 @@ var coalesceFunc = function.New(&function.Spec{
 		AllowDynamicType: true,
 		AllowNull:        true,
 	},
-	Type: func(args []cty.Value) (cty.Type, error) {
-		for _, a := range args {
-			if a.IsNull() {
-				continue
-			}
-			if a.Type() == cty.String && a.AsString() == "" {
-				continue
-			}
-			return a.Type(), nil
-		}
-		return cty.NilType, fmt.Errorf("no non-null, non-empty arguments")
-	},
+	Type: function.StaticReturnType(cty.DynamicPseudoType),
 	Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
 		for _, a := range args {
 			if a.IsNull() {
@@ -260,6 +208,23 @@ var coalesceFunc = function.New(&function.Spec{
 			return a, nil
 		}
 		return cty.NilVal, fmt.Errorf("no non-null, non-empty arguments")
+	},
+})
+
+// length(value) -> number. Unlike cty's LengthFunc it also accepts strings
+// (counted in characters) and objects, which is what HCL `{ ... }` maps are.
+var lengthFunc = function.New(&function.Spec{
+	Params: []function.Parameter{{Name: "value", Type: cty.DynamicPseudoType, AllowDynamicType: true}},
+	Type:   function.StaticReturnType(cty.Number),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		v := args[0]
+		if v.Type() == cty.String {
+			return stdlib.Strlen(v)
+		}
+		if !v.CanIterateElements() {
+			return cty.NilVal, fmt.Errorf("length: argument must be a string, list, map, set, tuple or object, got %s", v.Type().FriendlyName())
+		}
+		return cty.NumberIntVal(int64(v.LengthInt())), nil
 	},
 })
 
@@ -311,16 +276,22 @@ func filesetFunc(g *fsguard.Guard) function.Function {
 			if err != nil {
 				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, explainRelative(g, root, err))
 			}
-			matches, err := doublestar.Glob(fsys, pattern, doublestar.WithFilesOnly())
+			// Following symlinked directories lists every file again under
+			// each link (current -> . gives current/current/...), so don't.
+			matches, err := doublestar.Glob(fsys, pattern, doublestar.WithFilesOnly(), doublestar.WithNoFollow())
 			if err != nil {
 				return cty.NilVal, fmt.Errorf("fileset(%q, %q): %w", root, pattern, err)
 			}
-			if len(matches) == 0 {
-				return cty.SetValEmpty(cty.String), nil
-			}
 			vals := make([]cty.Value, 0, len(matches))
 			for _, m := range matches {
+				// WithNoFollow returns symlinks to directories as matches; drop them.
+				if fi, err := fs.Stat(fsys, m); err == nil && fi.IsDir() {
+					continue
+				}
 				vals = append(vals, cty.StringVal(filepath.ToSlash(m)))
+			}
+			if len(vals) == 0 {
+				return cty.SetValEmpty(cty.String), nil
 			}
 			return cty.SetVal(vals), nil
 		},
@@ -413,7 +384,9 @@ func tryFileFunc(g *fsguard.Guard) function.Function {
 }
 
 // exec(cmd, args...) -> trimmed stdout. Disabled unless --allow-exec is set.
-func execFunc(allow bool) function.Function {
+// Runs in dir (the config directory), like hooks, so a relative command such
+// as ./scripts/version.sh works wherever jordplate is run from.
+func execFunc(allow bool, dir string) function.Function {
 	return function.New(&function.Spec{
 		Params:   []function.Parameter{{Name: "command", Type: cty.String}},
 		VarParam: &function.Parameter{Name: "args", Type: cty.String},
@@ -427,7 +400,9 @@ func execFunc(allow bool) function.Function {
 			for _, a := range args[1:] {
 				cmdArgs = append(cmdArgs, a.AsString())
 			}
-			out, err := exec.Command(cmdName, cmdArgs...).Output()
+			c := exec.Command(cmdName, cmdArgs...)
+			c.Dir = dir
+			out, err := c.Output()
 			if err != nil {
 				if ee, ok := err.(*exec.ExitError); ok {
 					return cty.NilVal, fmt.Errorf("exec(%s) failed: %w: %s", cmdName, err, string(ee.Stderr))
@@ -470,8 +445,9 @@ var indexFunc = function.New(&function.Spec{
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		list := args[0]
 		target := args[1]
-		if list.IsNull() || !list.CanIterateElements() {
-			return cty.NilVal, fmt.Errorf("index: first argument must be a list, set, or tuple")
+		// Maps, objects and sets have no positions, only sorted keys.
+		if ty := list.Type(); !ty.IsListType() && !ty.IsTupleType() {
+			return cty.NilVal, fmt.Errorf("index: first argument must be a list or tuple, got %s", ty.FriendlyName())
 		}
 		i := 0
 		for it := list.ElementIterator(); it.Next(); {
@@ -491,7 +467,7 @@ var alltrueFunc = function.New(&function.Spec{
 	Type:   function.StaticReturnType(cty.Bool),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		v := args[0]
-		if v.IsNull() || !v.CanIterateElements() {
+		if !v.CanIterateElements() {
 			return cty.NilVal, fmt.Errorf("alltrue: argument must be a list, set, or tuple")
 		}
 		for it := v.ElementIterator(); it.Next(); {
@@ -510,7 +486,7 @@ var anytrueFunc = function.New(&function.Spec{
 	Type:   function.StaticReturnType(cty.Bool),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 		v := args[0]
-		if v.IsNull() || !v.CanIterateElements() {
+		if !v.CanIterateElements() {
 			return cty.NilVal, fmt.Errorf("anytrue: argument must be a list, set, or tuple")
 		}
 		for it := v.ElementIterator(); it.Next(); {
@@ -531,16 +507,20 @@ var transposeFunc = function.New(&function.Spec{
 	},
 	Type: function.StaticReturnType(cty.Map(cty.List(cty.String))),
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		// cty rejects a null map before Impl runs, but not nulls nested inside it.
 		in := args[0]
-		if in.IsNull() {
-			return cty.NilVal, fmt.Errorf("transpose: input must not be null")
-		}
 		out := map[string][]string{}
 		for it := in.ElementIterator(); it.Next(); {
 			k, list := it.Element()
 			key := k.AsString()
+			if list.IsNull() {
+				return cty.NilVal, fmt.Errorf("transpose: list for key %q is null", key)
+			}
 			for it2 := list.ElementIterator(); it2.Next(); {
 				_, v := it2.Element()
+				if v.IsNull() {
+					return cty.NilVal, fmt.Errorf("transpose: list for key %q contains null", key)
+				}
 				out[v.AsString()] = append(out[v.AsString()], key)
 			}
 		}
@@ -701,9 +681,15 @@ func urlGetFunc(allow bool) function.Function {
 			if resp.StatusCode >= 400 {
 				return cty.NilVal, fmt.Errorf("url_get: HTTP %d", resp.StatusCode)
 			}
-			body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+			const limit = 10 << 20
+			// Read one byte past the limit so an oversized body is an error,
+			// not silently cut (a cut YAML or JSON file often still parses).
+			body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 			if err != nil {
 				return cty.NilVal, fmt.Errorf("url_get: read body: %w", err)
+			}
+			if len(body) > limit {
+				return cty.NilVal, fmt.Errorf("url_get: response body is larger than 10 MiB")
 			}
 			return cty.StringVal(string(body)), nil
 		},

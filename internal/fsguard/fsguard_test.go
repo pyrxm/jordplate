@@ -165,6 +165,47 @@ func TestWriteFile_EscapesRejected(t *testing.T) {
 	}
 }
 
+func TestWriteFile_GitDirRejected(t *testing.T) {
+	root, _ := setup(t)
+	git := filepath.Join(root, ".git")
+	if err := os.MkdirAll(filepath.Join(git, "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(git, "config"), "orig")
+	mustWrite(t, filepath.Join(root, "sub", ".git"), "gitdir: ../.git") // submodule-style .git file
+	mustSymlink(t, ".git", filepath.Join(root, "g"))
+	// Dangling: following it on write would create a new file inside .git.
+	mustSymlink(t, filepath.Join(".git", "commondir"), filepath.Join(root, "dangling-git"))
+	g := open(t, root, false)
+
+	for _, p := range []string{
+		".git/config",
+		".git/hooks/pre-commit",
+		".GIT/config",  // case-insensitive filesystems map this to .git
+		".git./config", // so does Windows, which drops trailing dots
+		"sub/.git",
+		"g/config",
+		"g/hooks/pre-commit",
+		"dangling-git",
+	} {
+		if err := g.WriteFile(p, []byte("pwned"), 0o644); !errors.Is(err, ErrGitDir) {
+			t.Errorf("WriteFile(%q) err = %v, want ErrGitDir", p, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(git, "config")); string(b) != "orig" {
+		t.Errorf(".git/config modified: %q", b)
+	}
+	for _, name := range []string{"commondir", filepath.Join("hooks", "pre-commit")} {
+		if _, err := os.Lstat(filepath.Join(git, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf(".git/%s exists after refused write (err = %v)", name, err)
+		}
+	}
+
+	if err := open(t, root, true).WriteFile(".git/config", []byte("ok"), 0o644); err != nil {
+		t.Errorf("unrestricted WriteFile(.git/config): %v", err)
+	}
+}
+
 func TestStat(t *testing.T) {
 	root, outside := setup(t)
 	g := open(t, root, false)
@@ -201,9 +242,6 @@ func TestFS(t *testing.T) {
 func TestUnrestricted(t *testing.T) {
 	root, outside := setup(t)
 	g := open(t, root, true)
-	if g.Confined() {
-		t.Fatal("unrestricted guard reports Confined() = true")
-	}
 	if err := g.Check("../outside/secret"); err != nil {
 		t.Errorf("Check: %v", err)
 	}

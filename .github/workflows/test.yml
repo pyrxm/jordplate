@@ -17,9 +17,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -123,7 +123,7 @@ jobs:
       - name: comment on PR
         if: github.event_name == 'pull_request' && always()
         continue-on-error: true
-        uses: marocchino/sticky-pull-request-comment@v2
+        uses: marocchino/sticky-pull-request-comment@c3e6139e1aa911ef0265c0fbefdcf036f68acdfe # v4.0.2
         with:
           header: test-results
           path: comment.md
@@ -135,3 +135,19 @@ jobs:
           echo "vet exit:  ${{ steps.vet.outputs.exit }}"
           echo "test exit: ${{ steps.test.outputs.exit }}"
           exit 1
+
+  # The job above runs the exact go.mod version (the minimum); releases are
+  # built with the latest stable Go, so test that too.
+  test-stable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: true
+
+      - run: go vet ./...
+
+      - run: go test -race -count=1 ./...

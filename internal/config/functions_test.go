@@ -200,7 +200,7 @@ func TestTryFileFunc(t *testing.T) {
 }
 
 func TestExecFunc_Disabled(t *testing.T) {
-	fn := execFunc(false)
+	fn := execFunc(false, "")
 	_, err := fn.Call([]cty.Value{cty.StringVal("echo"), cty.StringVal("hi")})
 	if err == nil {
 		t.Fatal("expected error when exec is disabled, got nil")
@@ -208,7 +208,7 @@ func TestExecFunc_Disabled(t *testing.T) {
 }
 
 func TestExecFunc_Allowed(t *testing.T) {
-	fn := execFunc(true)
+	fn := execFunc(true, "")
 	got, err := fn.Call([]cty.Value{cty.StringVal("echo"), cty.StringVal("hello"), cty.StringVal("world")})
 	if err != nil {
 		t.Fatalf("exec: %v", err)
@@ -317,6 +317,37 @@ func TestFilesetFunc(t *testing.T) {
 				t.Errorf("pattern %q: got %v, want %v", tc.pattern, paths, tc.want)
 			}
 		})
+	}
+}
+
+func TestFilesetFunc_DoesNotFollowSymlinkedDirs(t *testing.T) {
+	// current -> . used to list every file again under current/,
+	// current/current/, ... (and links multiply that).
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.yaml"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "current")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := os.Symlink("a.yaml", filepath.Join(dir, "link.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pattern := range []string{"**/*.yaml", "**"} {
+		got, err := filesetFunc(confined(t, dir)).Call([]cty.Value{cty.StringVal(dir), cty.StringVal(pattern)})
+		if err != nil {
+			t.Fatalf("fileset: %v", err)
+		}
+		var paths []string
+		for _, v := range ToGo(got).([]any) {
+			paths = append(paths, v.(string))
+		}
+		sort.Strings(paths)
+		// Symlinked files are still listed; symlinked directories are not.
+		if want := []string{"a.yaml", "link.yaml"}; !reflect.DeepEqual(paths, want) {
+			t.Errorf("pattern %q: got %v, want %v", pattern, paths, want)
+		}
 	}
 }
 
@@ -434,6 +465,58 @@ func TestTransposeFunc(t *testing.T) {
 	}
 	if !reflect.DeepEqual(ToGo(got), want) {
 		t.Errorf("got %v, want %v", ToGo(got), want)
+	}
+}
+
+func TestTransposeFunc_NullsAreErrors(t *testing.T) {
+	// A null used to panic inside transpose, and users saw a goroutine dump.
+	for name, in := range map[string]cty.Value{
+		"null_element": cty.MapVal(map[string]cty.Value{
+			"a": cty.ListVal([]cty.Value{cty.StringVal("x"), cty.NullVal(cty.String)}),
+		}),
+		"null_list": cty.MapVal(map[string]cty.Value{"a": cty.NullVal(cty.List(cty.String))}),
+		"null_map":  cty.NullVal(cty.Map(cty.List(cty.String))),
+	} {
+		_, err := transposeFunc.Call([]cty.Value{in})
+		if err == nil || strings.Contains(err.Error(), "panic") {
+			t.Errorf("%s: err = %v, want a plain error", name, err)
+		}
+	}
+}
+
+func TestCollectionFuncs_NullArgumentIsError(t *testing.T) {
+	null := cty.NullVal(cty.List(cty.String))
+	if _, err := alltrueFunc.Call([]cty.Value{null}); err == nil {
+		t.Error("alltrue(null): want error")
+	}
+	if _, err := anytrueFunc.Call([]cty.Value{null}); err == nil {
+		t.Error("anytrue(null): want error")
+	}
+	if _, err := indexFunc.Call([]cty.Value{null, cty.StringVal("x")}); err == nil {
+		t.Error("index(null, x): want error")
+	}
+}
+
+func TestIndexFunc_OnlyListsAndTuples(t *testing.T) {
+	x, y := cty.StringVal("x"), cty.StringVal("y")
+	for name, list := range map[string]cty.Value{
+		"list":  cty.ListVal([]cty.Value{y, x}),
+		"tuple": cty.TupleVal([]cty.Value{y, x}),
+	} {
+		got, err := indexFunc.Call([]cty.Value{list, x})
+		if err != nil || !got.RawEquals(cty.NumberIntVal(1)) {
+			t.Errorf("index(%s, x) = %#v, %v; want 1", name, got, err)
+		}
+	}
+	// Maps and sets have no positions; index used to return their sorted-key order.
+	for name, coll := range map[string]cty.Value{
+		"object": cty.ObjectVal(map[string]cty.Value{"b": y, "a": x}),
+		"map":    cty.MapVal(map[string]cty.Value{"b": y, "a": x}),
+		"set":    cty.SetVal([]cty.Value{y, x}),
+	} {
+		if got, err := indexFunc.Call([]cty.Value{coll, x}); err == nil {
+			t.Errorf("index(%s, x) = %#v, want error", name, got)
+		}
 	}
 }
 
@@ -575,6 +658,31 @@ func TestUrlGetFunc(t *testing.T) {
 	}
 }
 
+func TestUrlGetFunc_TooLargeIsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("a", 10<<20+1)))
+	}))
+	defer srv.Close()
+
+	_, err := urlGetFunc(true).Call([]cty.Value{cty.StringVal(srv.URL)})
+	if err == nil || !strings.Contains(err.Error(), "10 MiB") {
+		t.Errorf("err = %v, want error about the 10 MiB limit", err)
+	}
+}
+
+func TestExecFunc_RunsInConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(writeHCL(t, dir, `locals { wd = exec("pwd") }`), Options{AllowExec: true})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got, _ := filepath.EvalSymlinks(cfg.Locals["wd"].AsString())
+	want, _ := filepath.EvalSymlinks(dir)
+	if got != want {
+		t.Errorf("exec(\"pwd\") = %q, want config dir %q", got, want)
+	}
+}
+
 // Without --allow-net, url_get must fail without making a request, including
 // when wrapped in try()/can().
 func TestUrlGetFunc_DisabledByDefault(t *testing.T) {
@@ -656,6 +764,36 @@ func TestGetPlatformFunc(t *testing.T) {
 }
 
 // Smoke test for stdlib-backed functions to confirm wiring.
+func TestLengthFunc(t *testing.T) {
+	hcl := `
+locals {
+  str    = length("héllo")
+  object = length({ a = 1, b = 2 })
+  map    = length(zipmap(["a", "b", "c"], [1, 2, 3]))
+  list   = length(split(",", "a,b,c,d"))
+  tuple  = length([1, "x"])
+}
+template "t" {
+  source      = "x.j2"
+  destination = "x.out"
+}
+`
+	cfg, err := Load(writeHCL(t, t.TempDir(), hcl), Options{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for name, want := range map[string]int64{"str": 5, "object": 2, "map": 3, "list": 4, "tuple": 2} {
+		if got := ToGo(cfg.Locals[name]); got != want {
+			t.Errorf("length(%s) = %v, want %d", name, got, want)
+		}
+	}
+
+	_, err = Load(writeHCL(t, t.TempDir(), `locals { n = length(1) }`), Options{})
+	if err == nil {
+		t.Error("length(1): expected error, got nil")
+	}
+}
+
 func TestStdlibWiring(t *testing.T) {
 	dir := t.TempDir()
 	hcl := `

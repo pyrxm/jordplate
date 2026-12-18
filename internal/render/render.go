@@ -36,14 +36,10 @@ func Render(fsys *fsguard.Guard, sourcePath string, values cty.Value) (string, e
 		return "", fmt.Errorf("parse template: %w", err)
 	}
 
-	ctx := map[string]any{}
-	if values.IsKnown() && !values.IsNull() {
-		converted := config.ToGo(values)
-		if m, ok := converted.(map[string]any); ok {
-			ctx = m
-		} else {
-			ctx["values"] = converted
-		}
+	// config.Load only lets objects through, and null means no variables.
+	ctx, ok := config.ToGo(values).(map[string]any)
+	if !ok {
+		ctx = map[string]any{}
 	}
 
 	out, err := tpl.ExecuteToString(exec.NewContext(ctx))
@@ -58,9 +54,12 @@ func Render(fsys *fsguard.Guard, sourcePath string, values cty.Value) (string, e
 // As with FileSystemLoader, relative names resolve against dir: the directory
 // of the template doing the including.
 type guardedLoader struct {
-	fs  *fsguard.Guard
-	dir string
+	fs    *fsguard.Guard
+	dir   string
+	depth int // include/import/extends nesting, so a cycle errors instead of overflowing the stack
 }
+
+const maxIncludeDepth = 100
 
 func (l *guardedLoader) Resolve(name string) (string, error) {
 	p := name
@@ -87,12 +86,15 @@ func (l *guardedLoader) Read(name string) (io.Reader, error) {
 }
 
 func (l *guardedLoader) Inherit(from string) (loaders.Loader, error) {
+	if l.depth >= maxIncludeDepth {
+		return nil, fmt.Errorf("templates nested more than %d deep at %s; do they include each other?", maxIncludeDepth, from)
+	}
 	if from == "" {
-		return &guardedLoader{fs: l.fs, dir: l.dir}, nil
+		return &guardedLoader{fs: l.fs, dir: l.dir, depth: l.depth + 1}, nil
 	}
 	p, err := l.Resolve(from)
 	if err != nil {
 		return nil, err
 	}
-	return &guardedLoader{fs: l.fs, dir: filepath.Dir(p)}, nil
+	return &guardedLoader{fs: l.fs, dir: filepath.Dir(p), depth: l.depth + 1}, nil
 }

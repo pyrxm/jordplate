@@ -11,19 +11,26 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Not go.mod: its `go 1.26.0` would pin that exact patch release, and
+          # binaries would miss every later Go security fix.
+          go-version: stable
           cache: true
 
-      - uses: goreleaser/goreleaser-action@v6
+      # test.yml does not run on tags, and this Go may be newer than CI last saw.
+      - run: go test -count=1 ./...
+
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: '~> v2'
+          # Exact version, so every release is built by a known goreleaser.
+          # Dependabot does not update this input: bump it by hand.
+          version: v2.20.6
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -121,6 +121,36 @@ func TestCollectHCLFiles_Directory(t *testing.T) {
 	}
 }
 
+func TestCollectHCLFiles_SkipsSymlinks(t *testing.T) {
+	// A checked-out repo can hold x.hcl -> ~/.bashrc; fmt must not rewrite
+	// files outside the tree it was pointed at.
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "bashrc")
+	writeFileT(t, outside, "FOO=bar\n")
+	writeFileT(t, filepath.Join(dir, "a.hcl"), "")
+	writeFileT(t, filepath.Join(dir, "sub", "b.hcl"), "")
+	for _, link := range []string{filepath.Join(dir, "x.hcl"), filepath.Join(dir, "sub", "y.hcl")} {
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+	}
+
+	for _, recursive := range []bool{false, true} {
+		got, err := collectHCLFiles(dir, recursive)
+		if err != nil {
+			t.Fatalf("collectHCLFiles: %v", err)
+		}
+		sort.Strings(got)
+		want := []string{filepath.Join(dir, "a.hcl")}
+		if recursive {
+			want = append(want, filepath.Join(dir, "sub", "b.hcl"))
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("recursive=%v: got %v, want %v", recursive, got, want)
+		}
+	}
+}
+
 func TestCollectHCLFiles_Recursive(t *testing.T) {
 	dir := t.TempDir()
 	writeFileT(t, filepath.Join(dir, "a.hcl"), "")

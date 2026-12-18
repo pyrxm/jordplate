@@ -10,6 +10,7 @@ project is recorded in `go.mod` / `go.sum`.
 | Module | License | Source |
 | --- | --- | --- |
 | `dario.cat/mergo` | BSD-3-Clause | https://github.com/darccio/mergo |
+| `filippo.io/age` | BSD-3-Clause | https://github.com/FiloSottile/age |
 | `github.com/bmatcuk/doublestar/v4` | MIT | https://github.com/bmatcuk/doublestar |
 | `github.com/hashicorp/hcl/v2` | MPL-2.0 | https://github.com/hashicorp/hcl |
 | `github.com/nikolalohinski/gonja/v2` | MIT | https://github.com/nikolalohinski/gonja |
@@ -21,6 +22,7 @@ project is recorded in `go.mod` / `go.sum`.
 
 | Module | License | Source |
 | --- | --- | --- |
+| `filippo.io/hpke` | BSD-3-Clause | https://github.com/FiloSottile/hpke |
 | `github.com/agext/levenshtein` | Apache-2.0 | https://github.com/agext/levenshtein |
 | `github.com/apparentlymart/go-textseg/v15` | MIT (with Apache-2.0 Unicode tables) | https://github.com/apparentlymart/go-textseg |
 | `github.com/apparentlymart/go-textseg/v17` | MIT | https://github.com/apparentlymart/go-textseg |
@@ -34,6 +36,7 @@ project is recorded in `go.mod` / `go.sum`.
 | `github.com/pkg/errors` | BSD-2-Clause | https://github.com/pkg/errors |
 | `github.com/sirupsen/logrus` | MIT | https://github.com/sirupsen/logrus |
 | `github.com/spf13/pflag` | BSD-3-Clause | https://github.com/spf13/pflag |
+| `golang.org/x/crypto` | BSD-3-Clause | https://cs.opensource.google/go/x/crypto |
 | `golang.org/x/exp` | BSD-3-Clause | https://cs.opensource.google/go/x/exp |
 | `golang.org/x/mod` | BSD-3-Clause | https://cs.opensource.google/go/x/mod |
 | `golang.org/x/sync` | BSD-3-Clause | https://cs.opensource.google/go/x/sync |
