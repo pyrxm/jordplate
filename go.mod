@@ -4,9 +4,9 @@ go 1.26.0
 
 require (
 	dario.cat/mergo v1.0.2
-	filippo.io/age v1.3.2
+	filippo.io/age v1.4.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
-	github.com/hashicorp/hcl/v2 v2.25.0
+	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/nikolalohinski/gonja/v2 v2.9.1 // v2.10.0 drops the variable name from StrictUndefined errors; see TestRender_StrictUndefinedRaises
 	github.com/spf13/cobra v1.10.2
 	github.com/zclconf/go-cty v1.20.0
