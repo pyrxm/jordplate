@@ -88,6 +88,10 @@ jordplate render [flags]
       --allow-net        allow url_get() to make HTTP requests
       --allow-any-path   allow template paths, includes and file functions to reach
                          outside the config file's directory
+      --age-identity FILE
+                         age identity file for decrypt() (key pairs); repeatable
+      --age-passphrase-file FILE
+                         file containing the passphrase for decrypt()
 ```
 
 Source/destination paths in the config are resolved relative to the directory
@@ -258,6 +262,7 @@ templates still render. With `--dry-run`, hooks are never executed; instead
 | `fileset(dir, pattern)` | Set of file paths matching `pattern` under `dir`. Supports `**` recursive globs |
 | `exec(cmd, args...)` | Run an external command in the config file's directory (like hooks) and return trimmed stdout. Disabled unless `--allow-exec` is passed |
 | `url_get(url)` | HTTP GET, returns response body. 10 s timeout; a body over 10 MiB is an error. Disabled unless `--allow-net` is passed |
+| `decrypt(ciphertext)` | Decrypt an ASCII-armored [age](https://age-encryption.org) value. Needs `--age-identity` or `--age-passphrase-file`; under `--dry-run` it returns `ENCRYPTED` instead. See [Encrypted values](#encrypted-values) |
 
 `file`, `tryfile`, `fileexists` and `fileset` resolve relative paths against
 the **working directory** (unlike template `source`/`destination`, which are
@@ -353,11 +358,101 @@ producing an empty string, so typos surface immediately at render time.
 sources, must stay inside the config file's directory unless `--allow-any-path`
 is passed.
 
+## Encrypted values
+
+Secrets can be committed encrypted with [age](https://age-encryption.org) and
+decrypted only when jordplate renders, for example in a container entrypoint
+that writes a config file for the application. The repository and the image
+hold ciphertext; plaintext exists only in the rendered files. A runnable
+example, with a throwaway demo key, is in
+[`examples/encrypted`](examples/encrypted/jordplate.hcl).
+
+Encrypt each value separately, in ASCII armor (`-a`), to the public key (or
+with a passphrase, `-p`):
+
+```sh
+printf '%s' "$DB_PASSWORD" | age -a -r "$AGE_RECIPIENT"   # your public key, age1...
+```
+
+Use `printf '%s'`, not `echo`: `echo` adds a newline, and `decrypt()` returns
+the plaintext exactly, newline included.
+
+Keep the values in a YAML file as block scalars and decrypt them in a `for`
+expression, or inline them with an indented heredoc:
+
+```yaml
+# secrets.yaml
+db_password: |
+  -----BEGIN AGE ENCRYPTED FILE-----
+  YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBmZ3R...
+  -----END AGE ENCRYPTED FILE-----
+```
+
+```hcl
+locals {
+  secrets = { for k, v in yamldecode(file("secrets.yaml")) : k => decrypt(v) }
+
+  api_key = decrypt(<<-EOT
+    -----BEGIN AGE ENCRYPTED FILE-----
+    YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBmZ3R...
+    -----END AGE ENCRYPTED FILE-----
+    EOT
+  )
+}
+```
+
+Render with the private key, or a file containing the passphrase:
+
+```sh
+jordplate render --age-identity /mnt/secrets-store/age-key
+jordplate render --age-passphrase-file /run/secrets/age-passphrase
+```
+
+To take the key or passphrase from an environment variable, pass it on
+standard input. Copy it into an unexported shell variable first, so the
+config's `env()`, `exec()` and hooks cannot see it:
+
+```sh
+pw=$AGE_PASSPHRASE; unset AGE_PASSPHRASE
+printf '%s' "$pw" | jordplate render --age-passphrase-file /dev/stdin
+
+key=$AGE_KEY; unset AGE_KEY
+printf '%s\n' "$key" | jordplate render --age-identity /dev/stdin
+
+# bash: process substitution leaves standard input free
+jordplate render --age-passphrase-file <(printf '%s' "$pw")
+```
+
+Standard input can only be read once, so only one flag can use `/dev/stdin`;
+in bash, give the other one a `<(...)`.
+
+- Both flags read their file from any path (such as a Kubernetes CSI secrets
+  mount), since they come from whoever runs jordplate, not from the config.
+  During a key rotation, pass `--age-identity` once per key file, or put
+  several keys in one file.
+  One trailing newline is stripped from the passphrase file.
+- Without either flag, `decrypt()` fails.
+- `--dry-run` never decrypts and needs no key: each `decrypt()` call returns
+  `ENCRYPTED`, so previews and the hook commands they print show the
+  placeholder. Values that are not valid age armor, or whose age header is
+  damaged, still fail; damage further into a value only shows up when it is
+  decrypted. An entire
+  file encrypted as one value can be decrypted (`yamldecode(decrypt(file(...)))`)
+  but not previewed, because dry-run cannot see its structure.
+- Prefer key pairs when there are many values: age deliberately makes each
+  passphrase-encrypted value expensive to decrypt (about 1 s and 256 MB).
+- Rendered files contain the plaintext and are written with mode 0644.
+- Known limits: secrets that are not valid UTF-8 are rejected (base64-encode
+  binary secrets first); non-ASCII secrets may be NFC-normalized; and an error
+  from something that consumes a decrypted value, such as `yamldecode`, or a
+  secret used as a file path (`file()`, `{% include %}`), can quote part of it.
+
 ## Security
 
 Treat a jordplate config and its templates like a script: review configs from
 untrusted sources (pull requests, third-party repositories) before rendering
-them, and never pass an `--allow-*` flag for a config you have not reviewed.
+them, and never pass an `--allow-*` or `--age-*` flag for a config you have not
+reviewed.
 
 Without any flags, jordplate limits what a config can do:
 
@@ -370,6 +465,7 @@ Without any flags, jordplate limits what a config can do:
 | Write into a `.git` directory (even inside the config directory) | **blocked** | `--allow-any-path` |
 | Make HTTP requests (`url_get()`) | **blocked** | `--allow-net` |
 | Run commands (`exec()`, `pre_hook`, `post_hook`) | **blocked** | `--allow-exec` |
+| Decrypt age values (`decrypt()`) | needs a key | `--age-identity` / `--age-passphrase-file` |
 
 "The config directory" is the directory containing the HCL file. Confinement
 uses Go's [`os.Root`](https://pkg.go.dev/os#Root): absolute paths, `..`

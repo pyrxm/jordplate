@@ -1,0 +1,6 @@
+# DEMO KEY ONLY. It is committed so this example renders; anyone can read
+# values encrypted to it. Never commit a real private key: mount it at
+# runtime instead (for example with the Azure Key Vault CSI driver).
+# created: 2026-12-18T18:11:31Z
+# public key: age12g0mtkzyeklrcs4zg06wxn7fwccl68w9kvhuc8a7e76freea7vdsut4dhk
+AGE-SECRET-KEY-1CK3J8HYZ2U97WAV2ST8W49WU8V4NZHATJHTPSZWAWQHYK4TM2USQE52MC9

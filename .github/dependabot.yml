@@ -1,0 +1,37 @@
+version: 2
+updates:
+  # Keeps the actions used in .github/workflows up to date.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release before proposing it, so a compromised or
+    # broken release has time to be noticed. Security updates are not delayed.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: chore(deps)
+
+  # Keeps the Go modules in go.mod up to date.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Held at v2.9.1: v2.10.0 drops the variable name from StrictUndefined
+      # errors (see go.mod and TestRender_StrictUndefinedRaises). Ignore rules
+      # also stop security PRs for it, so watch Dependabot alerts.
+      - dependency-name: github.com/nikolalohinski/gonja/v2
+        versions: [">= 2.10.0"]
+    groups:
+      go-modules:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: chore(deps)

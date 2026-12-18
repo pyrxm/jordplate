@@ -96,6 +96,7 @@ func stdFunctions(opts Options) map[string]function.Function {
 		"sha512":       sha512Func,
 
 		"url_get": urlGetFunc(opts.AllowNet),
+		"decrypt": decryptFunc(opts.AgeIdentities, opts.DryRun),
 		"type":    typeFunc,
 
 		"get_platform": getPlatformFunc,

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"filippo.io/age"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/pyrxm/jordplate/internal/fsguard"
@@ -26,6 +27,13 @@ type Options struct {
 	// FS mediates file(), tryfile(), fileexists() and fileset(). When nil,
 	// Load confines them to the directory containing the config file.
 	FS *fsguard.Guard
+
+	// AgeIdentities are the identities decrypt() tries; nil makes decrypt()
+	// fail outside dry-run.
+	AgeIdentities []age.Identity
+
+	// DryRun makes decrypt() return a placeholder instead of decrypting.
+	DryRun bool
 }
 
 // Config is the fully-evaluated jordplate configuration.

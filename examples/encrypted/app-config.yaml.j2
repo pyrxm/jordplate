@@ -1,0 +1,9 @@
+# Rendered by jordplate from age-encrypted values. tojson quotes each secret,
+# so characters such as ':' or '#' in a value cannot break the YAML.
+database:
+  host: {{ db_host }}
+  user: {{ db_user }}
+  password: {{ db_password | tojson }}
+api:
+  key: {{ api_key | tojson }}
+

@@ -3,10 +3,12 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"filippo.io/age"
 	"github.com/pyrxm/jordplate/internal/config"
 	"github.com/pyrxm/jordplate/internal/fsguard"
 	"github.com/pyrxm/jordplate/internal/render"
@@ -14,11 +16,13 @@ import (
 )
 
 type renderOptions struct {
-	configPath   string
-	dryRun       bool
-	allowExec    bool
-	allowNet     bool
-	allowAnyPath bool
+	configPath        string
+	dryRun            bool
+	allowExec         bool
+	allowNet          bool
+	allowAnyPath      bool
+	ageIdentityFiles  []string
+	agePassphraseFile string
 }
 
 var renderOpts renderOptions
@@ -47,10 +51,20 @@ func runRender(stdout, stderr io.Writer, o renderOptions) error {
 	}
 	defer fsys.Close()
 
+	// Dry-run never decrypts, so it needs no key and ignores the key flags.
+	var ids []age.Identity
+	if !o.dryRun {
+		if ids, err = loadAgeIdentities(o.ageIdentityFiles, o.agePassphraseFile); err != nil {
+			return err
+		}
+	}
+
 	cfg, err := config.Load(absCfg, config.Options{
-		AllowExec: o.allowExec,
-		AllowNet:  o.allowNet,
-		FS:        fsys,
+		AllowExec:     o.allowExec,
+		AllowNet:      o.allowNet,
+		FS:            fsys,
+		AgeIdentities: ids,
+		DryRun:        o.dryRun,
 	})
 	if err != nil {
 		return err
@@ -155,5 +169,42 @@ func init() {
 	f.BoolVar(&renderOpts.allowExec, "allow-exec", false, "allow exec() and pre_hook/post_hook blocks to run external commands")
 	f.BoolVar(&renderOpts.allowNet, "allow-net", false, "allow url_get() to make HTTP requests")
 	f.BoolVar(&renderOpts.allowAnyPath, "allow-any-path", false, "allow template paths, includes and file functions to reach outside the config file's directory")
+	f.StringArrayVar(&renderOpts.ageIdentityFiles, "age-identity", nil, "age identity file for decrypt() (key pairs); repeatable")
+	f.StringVar(&renderOpts.agePassphraseFile, "age-passphrase-file", "", "file containing the passphrase for decrypt()")
 	rootCmd.AddCommand(renderCmd)
+}
+
+// loadAgeIdentities reads the key files given by --age-identity (repeatable) and
+// --age-passphrase-file. They come from whoever runs jordplate (for example a
+// Kubernetes CSI mount), not from the config, so they are read directly
+// rather than through the config-directory guard.
+func loadAgeIdentities(identityFiles []string, passphraseFile string) ([]age.Identity, error) {
+	var ids []age.Identity
+	for _, path := range identityFiles {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("--age-identity: %w", err)
+		}
+		parsed, err := age.ParseIdentities(f)
+		f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("--age-identity %s: %w", path, err)
+		}
+		ids = append(ids, parsed...)
+	}
+	if passphraseFile != "" {
+		b, err := os.ReadFile(passphraseFile)
+		if err != nil {
+			return nil, fmt.Errorf("--age-passphrase-file: %w", err)
+		}
+		// One trailing newline is almost always an artefact of how the file
+		// was written (echo, editors), not part of the passphrase.
+		pass := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+		id, err := age.NewScryptIdentity(pass)
+		if err != nil {
+			return nil, fmt.Errorf("--age-passphrase-file: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
