@@ -9,7 +9,7 @@ require (
 	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/nikolalohinski/gonja/v2 v2.9.1 // v2.10.0 drops the variable name from StrictUndefined errors; see TestRender_StrictUndefinedRaises
 	github.com/spf13/cobra v1.10.2
-	github.com/zclconf/go-cty v1.20.0
+	github.com/zclconf/go-cty v1.20.1
 	github.com/zclconf/go-cty-yaml v1.2.0
 )
 
